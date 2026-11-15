@@ -10439,14 +10439,6 @@ do
     print(string.format("[LouisHub v%s] Part 3/4 initialized (Dmc Auto-Dribble + Dmc GK Link + Visuals ready)", LouisHub.Version))
 end
 
-Bilang "lanjut part 4" untuk Part 4/4 (Bilingual UI Dashboard yang sudah
-bersih 100% dari teks mentah LBL_/SEC_/SUB_, semua kontrol GK & Dribble Dmc
-terpasang, QuickHud + UI Hit-Test integration, ToastManager, dan Config
-Save/Load). Berikut Part 4/4 (Bilingual UI Dashboard lengkap dengan seluruh
-kontrol Dmc Goalkeeper & Dmc Auto-Dribble, label UI yang sudah 100% bersih tanpa
-awalan LBL_/SEC_/SUB_, QuickHUD adaptif mobile/PC, UI hit-test integration agar
-klik menu tidak mengganggu Dmc Auto-Dribble, serta Config JSON Save/Load).
-
 --============================================================================
 -- LOUIS HUB // ILLEGAL SOCCER SUITE v2.2.0
 -- PART 4/4: BILINGUAL DASHBOARD, DMC GK/DRIBBLE UI, QUICK HUD & CONFIG
