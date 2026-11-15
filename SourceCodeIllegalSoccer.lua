@@ -1,7 +1,7 @@
 --============================================================================
--- LOUIS HUB // ILLEGAL SOCCER SUITE
--- PART 1: EXECUTOR RUNTIME, CORE ENGINE & READ-ONLY GAME BRIDGE
--- Compatible with Mobile & PC Executors (Zero Studio Dependency, Zero Monkey-Patching)
+-- LOUIS HUB // ILLEGAL SOCCER SUITE v2.0
+-- PART 1: EXECUTOR RUNTIME, HOOK GUARD, STORE & READ-ONLY GAME BRIDGES
+-- Compatible with Mobile & PC Executors (Zero Studio Dependency)
 --============================================================================
 
 local GlobalEnv = (type(getgenv) == "function" and getgenv()) or _G
@@ -70,7 +70,7 @@ end
 local LouisHub = {
     Name = "Louis Hub",
     GameName = "Illegal Soccer",
-    Version = "1.0.0",
+    Version = "2.0.0",
     PartLoaded = { [1] = true },
     _factories = {},
     _cache = {},
@@ -351,7 +351,7 @@ LouisHub.Define("Core/Scheduler", function(Require)
     Scheduler.__index = Scheduler
 
     function Scheduler.new(hubName)
-        local self = setmetatable({
+        return setmetatable({
             _name = hubName or "LouisHub",
             _janitor = Janitor.new(),
             _heartbeatTasks = {},
@@ -363,7 +363,6 @@ LouisHub.Define("Core/Scheduler", function(Require)
                 LastRenderMs = 0,
             },
         }, Scheduler)
-        return self
     end
 
     function Scheduler:AddHeartbeat(id, intervalSeconds, callback)
@@ -479,6 +478,116 @@ LouisHub.Define("Core/Scheduler", function(Require)
 end)
 
 --============================================================================
+-- MODULE: Core/HookGuard (Safe, Reversible Scoped Table Wrapper)
+-- Pure Luau table assignment: Zero hookfunction, Zero hookmetamethod
+--============================================================================
+LouisHub.Define("Core/HookGuard", function()
+    local HookGuard = {}
+    HookGuard.__index = HookGuard
+
+    -- Persist original functions across re-executions so we never double-wrap
+    if type(GlobalEnv._LouisHubOriginalHooks) ~= "table" then
+        GlobalEnv._LouisHubOriginalHooks = setmetatable({}, { __mode = "k" })
+    end
+    local GlobalOriginals = GlobalEnv._LouisHubOriginalHooks
+
+    function HookGuard.new(store)
+        return setmetatable({
+            _store = store,
+            _wrapped = {},
+            _disposed = false,
+        }, HookGuard)
+    end
+
+    function HookGuard:IsBypassEnabled()
+        if self._disposed then
+            return false
+        end
+        if self._store then
+            return self._store:Get("Meta.BypassMode") == true
+        end
+        return true
+    end
+
+    function HookGuard:Wrap(targetTable, methodName, wrapperFactory)
+        if self._disposed or type(targetTable) ~= "table" or type(methodName) ~= "string" then
+            return false
+        end
+        local currentFn = targetTable[methodName]
+        if type(currentFn) ~= "function" then
+            return false
+        end
+
+        local modOriginals = GlobalOriginals[targetTable]
+        if not modOriginals then
+            modOriginals = {}
+            GlobalOriginals[targetTable] = modOriginals
+        end
+
+        -- Capture the true original function only once
+        local trueOriginal = modOriginals[methodName]
+        if type(trueOriginal) ~= "function" then
+            trueOriginal = currentFn
+            modOriginals[methodName] = trueOriginal
+        end
+
+        local wrappedFn = wrapperFactory(trueOriginal, self)
+        if type(wrappedFn) ~= "function" then
+            return false
+        end
+
+        targetTable[methodName] = wrappedFn
+        table.insert(self._wrapped, {
+            target = targetTable,
+            key = methodName,
+            original = trueOriginal,
+            wrapped = wrappedFn,
+        })
+        return true
+    end
+
+    function HookGuard:Restore(targetTable, methodName)
+        for i = #self._wrapped, 1, -1 do
+            local entry = self._wrapped[i]
+            if entry.target == targetTable and entry.key == methodName then
+                pcall(function()
+                    if entry.target[entry.key] == entry.wrapped then
+                        entry.target[entry.key] = entry.original
+                    end
+                end)
+                table.remove(self._wrapped, i)
+            end
+        end
+    end
+
+    function HookGuard:RestoreAll()
+        for i = #self._wrapped, 1, -1 do
+            local entry = self._wrapped[i]
+            self._wrapped[i] = nil
+            pcall(function()
+                if type(entry.target) == "table" and type(entry.original) == "function" then
+                    entry.target[entry.key] = entry.original
+                end
+            end)
+        end
+    end
+
+    function HookGuard:GetWrappedCount()
+        return #self._wrapped
+    end
+
+    function HookGuard:Destroy()
+        if self._disposed then
+            return
+        end
+        self._disposed = true
+        self:RestoreAll()
+    end
+
+    return HookGuard
+end)
+
+--============================================================================
 -- MODULE: Core/Store (Reactive State + Executor JSON Config Save/Load)
 --============================================================================
 LouisHub.Define("Core/Store", function(Require)
@@ -493,32 +602,40 @@ LouisHub.Define("Core/Store", function(Require)
             ActiveProfile = "Default",
             AutoSave = true,
             AutoLoad = true,
+            BypassMode = true, -- Scoped Table Wrapping (ON by default)
         },
         UI = {
             DashboardOpen = false,
+            DashboardMinimized = false,
             HudLocked = false,
             HudScale = 1.0,
-            HudOpacity = 0.92,
+            HudOpacity = 0.94,
             ShowQuickBar = true,
             ShowTelemetryStrip = true,
+            ShowFloatingButton = true,
             ToggleKey = "RightShift",
-            QuickBarOffset = { X = 0.5, Y = 0.80 },
-            TelemetryOffset = { X = 0.5, Y = 0.08 },
+            FloatBtnPos = { XS = 0, XO = 18, YS = 0.14, YO = 0 },
+            TelemetryPos = { XS = 0.5, XO = 0, YS = 0, YO = 10 },
+            QuickBarPos = { XS = 0.5, XO = 0, YS = 1, YO = -76 },
+            RadarPos = { XS = 0, XO = 14, YS = 0.5, YO = -110 },
         },
         Striker = {
-            -- Shoot & Goal Placement
+            -- Shoot & Anti-GK Goal Placement
             AutoShoot = false,
             ShotMode = "SmartAuto", -- "Direct" | "FlickBicycle" | "SmartAuto"
             RangeMode = "Smart", -- "Smart" | "Custom"
-            MinShootDistance = 18,
-            MaxShootDistance = 65,
+            MinShootDistance = 16,
+            MaxShootDistance = 68,
             HardCapDistance = 100,
             QuickSnapDistance = 16,
-            ShotPlacement = "SmartCorner", -- "SmartCorner" | "TopLeft" | "TopRight" | "BottomLeft" | "BottomRight" | "CenterLow"
+            ShotPlacement = "AntiGK", -- "AntiGK" | "SmartCorner" | "TopLeft" | "TopRight" | "BottomLeft" | "BottomRight" | "CenterLow"
             PowerMode = "Adaptive", -- "Adaptive" | "Full" | "Manual"
-            ManualPowerPercent = 95,
+            ManualPowerPercent = 96,
             AutoCurveBypass = true,
             AntiBlockGate = true,
+            AntiGKReachCheck = true,
+            AntiGKMinMarginStuds = 5.5,
+            LockAimDuringShot = true,
 
             -- Volley / Bicycle / Headbutt
             AutoVolley = false,
@@ -526,13 +643,14 @@ LouisHub.Define("Core/Store", function(Require)
             AllowBicycleShot = true,
             AutoJumpForBicycle = true,
             AllowHeadbutt = true,
-            VolleyPlacement = "SmartCorner",
+            VolleyPlacement = "AntiGK",
 
-            -- Flick Combo & Counter Dribble
+            -- Flick Combo & Swept-Corridor Counter Dribble
             FlickComboKey = "F",
             AutoDribble = false,
-            DribbleTriggerDistance = 18,
+            DribbleTriggerDistance = 17,
             DribbleOnlyFacingMe = true,
+            FlickFallbackOnTackle = true,
 
             -- Pass & Movement Assists
             PassLaneRadar = true,
@@ -547,8 +665,10 @@ LouisHub.Define("Core/Store", function(Require)
             AutoDive = false,
             SmartDiveKey = "E",
             AutoJumpHighBall = true,
-            DiveReactionMinSpeed = 24,
-            MaxDiveMissStuds = 12,
+            DiveReactionMinSpeed = 20,
+            MaxDiveMissStuds = 13,
+            OptimalDiveWindowMax = 0.52,
+            UseVolleyBodyAssist = true,
             ClearGuard = true,
             GKZoneBadge = true,
         },
@@ -560,6 +680,7 @@ LouisHub.Define("Core/Store", function(Require)
             TrajectoryMaxBounces = 2,
             ShowReboundMarker = true,
             ShowGoalTargetMarker = true,
+            ShowDebugOverlays = true,
             AccentColor = { R = 64, G = 196, B = 255 },
         },
     }
@@ -747,7 +868,7 @@ LouisHub.Define("Core/Store", function(Require)
             end
         end
 
-        if path ~= "UI.DashboardOpen" then
+        if path ~= "UI.DashboardOpen" and path ~= "UI.DashboardMinimized" then
             self:_scheduleAutoSave()
         end
         return true
@@ -950,8 +1071,9 @@ LouisHub.Define("Bridge/GameModules", function()
         clearTable(failedAt)
     end
 
-    -- Predefined canonical paths extracted from Illegal Soccer
+    -- Canonical paths verified from decompiled Illegal Soccer sources
     GameModules.Paths = {
+        ActionChargeState = "Modules.Actions.ActionChargeState",
         ActionCommands = "Modules.Actions.ActionCommands",
         ActionLocks = "Modules.Actions.ActionLocks",
         ActionMotion = "Modules.Actions.ActionMotion",
@@ -974,10 +1096,12 @@ LouisHub.Define("Bridge/GameModules", function()
         KickPowerups = "Modules.Actions.KickPowerups",
         Pass = "Modules.Actions.Pass",
         RainbowFlick = "Modules.Actions.RainbowFlick",
+        ServerCooldownGrace = "Modules.Actions.ServerCooldownGrace",
         Shoot = "Modules.Actions.Shoot",
         ShotAimAssist = "Modules.Actions.ShotAimAssist",
         SlideTackle = "Modules.Actions.SlideTackle",
         Sprint = "Modules.Actions.Sprint",
+        Throw = "Modules.Actions.Throw",
 
         BallIds = "Modules.Ball.BallIds",
         BallCarry = "Modules.Ball.Carry",
@@ -1003,11 +1127,11 @@ LouisHub.Define("Bridge/GameModules", function()
         FieldBoundaryWorld = "Modules.Gameplay.FieldBoundaryWorld",
         FieldMarkers = "Modules.Gameplay.FieldMarkers",
         FieldSettings = "Modules.Gameplay.FieldSettings",
+        GoalkeeperPositioning = "Modules.Gameplay.GoalkeeperPositioning",
         GoalkeeperPrediction = "Modules.Gameplay.GoalkeeperPrediction",
         HitboxSettings = "Modules.Gameplay.HitboxSettings",
         MatchSettings = "Modules.Gameplay.MatchSettings",
         PracticeBoundaryWorld = "Modules.Gameplay.PracticeBoundaryWorld",
-        ServerCooldownGrace = "Modules.Actions.ServerCooldownGrace",
         TuningScope = "Modules.Gameplay.TuningScope",
         ActorTargeting = "Modules.Items.ActorTargeting",
         BarricadeStrikes = "Modules.Items.BarricadeStrikes",
@@ -1017,13 +1141,16 @@ LouisHub.Define("Bridge/GameModules", function()
 
         ClientActorTeams = "Client.Gameplay.ActorTeams",
         ClientBallRenderer = "Client.Gameplay.Ball.Renderer",
+        ClientAim = "Client.Gameplay.Actions.Aim",
         ClientChargePathPreview = "Client.Gameplay.Actions.ChargePathPreview",
         ClientDodge = "Client.Gameplay.Actions.Dodge",
         ClientPass = "Client.Gameplay.Actions.Pass",
         ClientShoot = "Client.Gameplay.Actions.Shoot",
         ClientSlideTackle = "Client.Gameplay.Actions.SlideTackleInput",
+        ClientTackleEffects = "Client.Gameplay.Actions.TackleEffects",
         ClientVolleyOpportunity = "Client.Gameplay.Actions.VolleyOpportunity",
         ClientKickoffFreeze = "Client.Gameplay.KickoffFreeze",
+        ClientCameraOffset = "Client.Gameplay.Player.CameraOffsetController",
         ClientGoalkeeperRole = "Client.Gameplay.Player.GoalkeeperRole",
         ClientMovement = "Client.Gameplay.Player.Movement",
         ClientSprint = "Client.Gameplay.Player.Sprint",
@@ -1049,7 +1176,7 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
     MatchBridge.__index = MatchBridge
 
     function MatchBridge.new()
-        local self = setmetatable({
+        return setmetatable({
             _janitor = Janitor.new(),
             _localPlayer = Players and Players.LocalPlayer or nil,
             _matchState = nil,
@@ -1062,7 +1189,6 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
             MatchStateChanged = Signal.new(),
             GoalAnnounced = Signal.new(),
         }, MatchBridge)
-        return self
     end
 
     function MatchBridge:_updateGoalkeeperFlag()
@@ -1117,10 +1243,11 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
                 if type(payload) ~= "table" then
                     return
                 end
-                local ms = GameModules.Get(GameModules.Paths.MatchSettings)
-                if payload.LocalTeamName ~= nil or payload.PlayerTeams ~= nil then
+                if payload.LocalTeamName ~= nil or payload.PlayerTeams ~= nil or payload.PlayerPositions ~= nil then
                     self._matchState = payload
-                    self._localTeamName = payload.LocalTeamName
+                    if payload.LocalTeamName ~= nil then
+                        self._localTeamName = payload.LocalTeamName
+                    end
                     if type(payload.PlayerTeams) == "table" then
                         self._playerTeams = payload.PlayerTeams
                     end
@@ -1131,7 +1258,7 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
                         self._isRainbowFlickUnlocked = payload.IsRainbowFlickUnlocked == true
                     end
                     self.MatchStateChanged:Fire(payload)
-                elseif ms and payload.Kind == nil then
+                elseif payload.Kind == nil then
                     self._matchState = payload
                     self.MatchStateChanged:Fire(payload)
                 end
@@ -1192,6 +1319,13 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
         return nil
     end
 
+    function MatchBridge:GetActorPositionName(userId)
+        if userId == nil then
+            return nil
+        end
+        return self._playerPositions[tostring(userId)]
+    end
+
     function MatchBridge:GetOpposingTeamName(teamName)
         local team = teamName or self:GetLocalTeamName()
         if not team then
@@ -1248,7 +1382,7 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
         end
         local map = workspace:FindFirstChild("Map")
         local data = map and map:FindFirstChild("Data")
-        local teamFolder = data and data:FindFirstChild(myTeam)
+        local teamFolder = data and myTeam and data:FindFirstChild(myTeam)
         local goal = teamFolder and teamFolder:FindFirstChild("Goal")
         if goal and goal:IsA("BasePart") then
             return goal
@@ -1312,19 +1446,109 @@ LouisHub.Define("Bridge/MatchBridge", function(Require)
 end)
 
 --============================================================================
--- MODULE: Bridge/BallBridge
+-- MODULE: Bridge/BallBridge (With Exact TackleEffects Event Parsing)
 --============================================================================
 LouisHub.Define("Bridge/BallBridge", function(Require)
+    local Janitor = Require("Core/Janitor")
+    local Signal = Require("Core/Signal")
     local GameModules = Require("Bridge/GameModules")
 
     local BallBridge = {}
     BallBridge.__index = BallBridge
 
     function BallBridge.new()
-        local self = setmetatable({
+        return setmetatable({
+            _janitor = Janitor.new(),
             _localPlayer = Players and Players.LocalPlayer or nil,
+            _lastGoalCrossing = nil,
+            PresentationEvent = Signal.new(),
+            BallStateReceived = Signal.new(),
         }, BallBridge)
-        return self
+    end
+
+    function BallBridge:Start()
+        -- Parse exact v_u_491 argument order from TackleEffects.lua
+        local function onPresentation(eventType, userId, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21)
+            if type(eventType) ~= "string" then
+                return
+            end
+            if eventType == "KickChargeStarted" or eventType == "KickChargeUpdated" or eventType == "KickReleased" or eventType == "KickChargeCanceled" then
+                self.PresentationEvent:Fire({
+                    EventType = eventType,
+                    UserId = userId,
+                    PassType = a1,
+                    AnimDirection = a2,
+                    ChargeSeconds = a3,
+                    AimDirection = a4,
+                    ReportedVelocity = a6,
+                    StartedAt = a7,
+                    IsActive = a8 == true,
+                    ActionId = a9,
+                    TargetPosition = a10,
+                    PresentationId = a11,
+                    TargetUserId = a12,
+                    IsBicycleKick = a14 == true,
+                    KickDirection = a15,
+                    Curve = a16,
+                    BallId = a19,
+                    BlockedGoalTeamName = a20,
+                    ExtraData = a21,
+                    ReceivedAt = os.clock(),
+                })
+            elseif eventType == "TackleStarted" then
+                self.PresentationEvent:Fire({
+                    EventType = eventType,
+                    UserId = userId,
+                    DurationSeconds = a1,
+                    AimDirection = a2,
+                    StartedAt = a7,
+                    ReceivedAt = os.clock(),
+                })
+            elseif eventType == "GoalkeeperDiveStarted" or eventType == "RainbowFlickStarted" then
+                self.PresentationEvent:Fire({
+                    EventType = eventType,
+                    UserId = userId,
+                    Arg1 = a1,
+                    StartedAt = a7 or a1,
+                    ReceivedAt = os.clock(),
+                })
+            end
+        end
+
+        local teRemote = GameModules.GetRemote("Ball", "TackleEffect")
+        if teRemote and teRemote.OnClientEvent then
+            self._janitor:Connect(teRemote.OnClientEvent, onPresentation, "BallTackleEffect")
+        end
+
+        local apRemote = GameModules.GetRemote("Ball", "ActionPresentationUpdate")
+        if apRemote and apRemote.OnClientEvent then
+            self._janitor:Connect(apRemote.OnClientEvent, onPresentation, "BallActionPres")
+        end
+
+        local stateRemote = GameModules.GetRemote("Ball", "State")
+        if stateRemote and stateRemote.OnClientEvent then
+            self._janitor:Connect(stateRemote.OnClientEvent, function(payload)
+                if type(payload) ~= "table" then
+                    return
+                end
+                if payload.GoalCrossingEvaluated and payload.GoalCrossingPosition then
+                    self._lastGoalCrossing = {
+                        BallId = payload.BallId,
+                        Position = payload.GoalCrossingPosition,
+                        Time = payload.GoalCrossingTime,
+                        GoalPart = payload.GoalCrossingGoalPart,
+                        ReceivedAt = os.clock(),
+                    }
+                elseif payload.Kind == "Owned" or payload.Kind == "Removed" then
+                    self._lastGoalCrossing = nil
+                end
+                self.BallStateReceived:Fire(payload)
+            end, "BallStateEvent")
+        end
+    end
+
+    function BallBridge:GetLastServerGoalCrossing()
+        return self._lastGoalCrossing
     end
 
     function BallBridge:GetServerTime()
@@ -1474,7 +1698,9 @@ LouisHub.Define("Bridge/BallBridge", function(Require)
     end
 
     function BallBridge:Destroy()
-        -- Read-only bridge, nothing persistent to clean
+        self.PresentationEvent:Destroy()
+        self.BallStateReceived:Destroy()
+        self._janitor:Destroy()
     end
 
     return BallBridge
@@ -1490,11 +1716,10 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
     PlayerBridge.__index = PlayerBridge
 
     function PlayerBridge.new(matchBridge)
-        local self = setmetatable({
+        return setmetatable({
             _localPlayer = Players and Players.LocalPlayer or nil,
             _matchBridge = matchBridge,
         }, PlayerBridge)
-        return self
     end
 
     function PlayerBridge:GetLocalPlayer()
@@ -1528,6 +1753,30 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
         end
         local v = root.AssemblyLinearVelocity
         return Vector3.new(v.X, 0, v.Z)
+    end
+
+    function PlayerBridge:GetMoveCommand()
+        local char = self:GetCharacter()
+        local cc = GameModules.Get(GameModules.Paths.CharacterControllers)
+        if char and cc and type(cc.GetMoveCommand) == "function" then
+            local ok, vec = pcall(cc.GetMoveCommand, char)
+            if ok and typeof(vec) == "Vector3" then
+                return vec
+            end
+        end
+        local hum = self:GetHumanoid()
+        return hum and hum.MoveDirection or Vector3.new(0, 0, 0)
+    end
+
+    function PlayerBridge:GetReticleAimRay()
+        local reticle = GameModules.Get(GameModules.Paths.ClientReticle)
+        if reticle and type(reticle.GetCameraAimRayWithoutHit) == "function" then
+            local ok, ray = pcall(reticle.GetCameraAimRayWithoutHit)
+            if ok and type(ray) == "table" then
+                return ray
+            end
+        end
+        return nil
     end
 
     function PlayerBridge:IsLanded()
@@ -1740,6 +1989,7 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
         local teammates = {}
         local enemies = {}
         local enemyGoalkeeper = nil
+        local fallbackGk = nil
 
         for _, char in ipairs(models) do
             if char and char.Parent and char ~= self:GetCharacter() then
@@ -1753,11 +2003,16 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
                 local vel = (charMotion and charMotion.GetVelocity and charMotion.GetVelocity(char))
                     or (root and root.AssemblyLinearVelocity)
                     or Vector3.new(0, 0, 0)
+                local cf = (charMotion and charMotion.GetCFrame and charMotion.GetCFrame(char))
+                    or (root and root.CFrame)
 
                 if pos and hum and hum.Health > 0 then
                     local teamName = self._matchBridge and self._matchBridge:GetActorTeamName(actor) or nil
-                    local isGk = (ms and ms.IsGoalkeeperCharacter and ms.IsGoalkeeperCharacter(char)) == true
-                    local isSliding = (slideTackle and slideTackle.GetSlidingUntil and slideTackle.GetSlidingUntil(char) ~= nil) == true
+                    local posName = self._matchBridge and self._matchBridge:GetActorPositionName(userId) or nil
+                    local hasGkAttr = (ms and ms.IsGoalkeeperCharacter and ms.IsGoalkeeperCharacter(char)) == true
+                    local isGk = hasGkAttr or (posName == "Goalkeeper")
+                    local slidingUntil = (slideTackle and slideTackle.GetSlidingUntil) and slideTackle.GetSlidingUntil(char) or nil
+                    local isSliding = slidingUntil ~= nil
                     local isRagdolled = (ragdoll and ragdoll.IsActorRagdolled and ragdoll.IsActorRagdolled(actor, char)) == true
                     local isStunned = (stun and stun.IsActorStunned and stun.IsActorStunned(actor, char)) == true
 
@@ -1769,10 +2024,14 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
                         Root = root,
                         Humanoid = hum,
                         Position = pos,
+                        CFrame = cf,
                         Velocity = vel,
                         TeamName = teamName,
+                        PositionName = posName,
+                        HasActiveGkRole = hasGkAttr,
                         IsGoalkeeper = isGk,
                         IsSliding = isSliding,
+                        SlidingUntil = slidingUntil,
                         IsRagdolled = isRagdolled,
                         IsStunned = isStunned,
                     }
@@ -1781,12 +2040,18 @@ LouisHub.Define("Bridge/PlayerBridge", function(Require)
                         table.insert(teammates, info)
                     elseif myTeam and teamName and teamName ~= myTeam then
                         table.insert(enemies, info)
-                        if isGk then
+                        if hasGkAttr then
                             enemyGoalkeeper = info
+                        elseif isGk and not fallbackGk then
+                            fallbackGk = info
                         end
                     end
                 end
             end
+        end
+
+        if not enemyGoalkeeper then
+            enemyGoalkeeper = fallbackGk
         end
 
         return {
@@ -1807,22 +2072,26 @@ end)
 -- BOOTSTRAP PART 1 CORE + BRIDGES
 --============================================================================
 local StoreClass = LouisHub.Require("Core/Store")
+local HookGuardClass = LouisHub.Require("Core/HookGuard")
 local SchedulerClass = LouisHub.Require("Core/Scheduler")
 local MatchBridgeClass = LouisHub.Require("Bridge/MatchBridge")
 local BallBridgeClass = LouisHub.Require("Bridge/BallBridge")
 local PlayerBridgeClass = LouisHub.Require("Bridge/PlayerBridge")
 
 local store = StoreClass.new()
+local hookGuard = HookGuardClass.new(store)
 local scheduler = SchedulerClass.new("LouisHub")
 local matchBridge = MatchBridgeClass.new()
 local ballBridge = BallBridgeClass.new()
 local playerBridge = PlayerBridgeClass.new(matchBridge)
 
 matchBridge:Start()
+ballBridge:Start()
 scheduler:Start()
 
 LouisHub.Context = {
     Store = store,
+    HookGuard = hookGuard,
     Scheduler = scheduler,
     Match = matchBridge,
     Ball = ballBridge,
@@ -1834,6 +2103,7 @@ LouisHub.Context = {
 }
 
 LouisHub.OnDestroy(function()
+    pcall(function() hookGuard:Destroy() end)
     pcall(function() scheduler:Destroy() end)
     pcall(function() matchBridge:Destroy() end)
     pcall(function() ballBridge:Destroy() end)
@@ -1841,15 +2111,17 @@ LouisHub.OnDestroy(function()
     pcall(function() store:Destroy() end)
 end)
 
-print(string.format("[LouisHub] Part 1 initialized (%s | Profile: %s | FileSave: %s)",
+print(string.format("[LouisHub v%s] Part 1 initialized (%s | Profile: %s | BypassMode: %s | FileSave: %s)",
+    LouisHub.Version,
     matchBridge:GetRoleName(),
     tostring(store:Get("Meta.ActiveProfile")),
+    tostring(store:Get("Meta.BypassMode")),
     tostring(store:IsFilePersistenceAvailable())
 ))
 
 --============================================================================
--- LOUIS HUB // ILLEGAL SOCCER SUITE
--- PART 2: PHYSICS, GOAL TARGET, VOLLEY, PASS, TACKLE & GOALKEEPER ANALYZERS
+-- LOUIS HUB // ILLEGAL SOCCER SUITE v2.0
+-- PART 2: PHYSICS, ANTI-GK GOAL SOLVER, VOLLEY, PASS, TACKLE & GK ANALYZERS
 -- Requires Part 1 (Core/* & Bridge/*) loaded in getgenv().LouisHub
 --============================================================================
 
@@ -1860,7 +2132,7 @@ if type(LouisHub) ~= "table" or not (LouisHub.PartLoaded and LouisHub.PartLoaded
     error("[LouisHub] Part 1 must be executed before Part 2!", 2)
 end
 
-local function clearTable(tbl)
+loca l function clearTable(tbl)
     if type(table.clear) == "function" then
         table.clear(tbl)
         return
@@ -1879,6 +2151,9 @@ local function flatVec(v)
 end
 
 local function flatUnit(v, fallback)
+    if typeof(v) ~= "Vector3" then
+        return fallback
+    end
     local fv = Vector3.new(v.X, 0, v.Z)
     if fv.Magnitude > 1e-4 then
         return fv.Unit
@@ -2059,7 +2334,7 @@ LouisHub.Define("Engine/PhysicsPredictor", function(Require)
 end)
 
 --============================================================================
--- MODULE: Engine/GoalTargetSolver (Striker Goal Mouth, Smart Corner, Curve Bypass)
+-- MODULE: Engine/GoalTargetSolver (Anti-GK Corner Scoring & Inverse AimRay)
 --============================================================================
 LouisHub.Define("Engine/GoalTargetSolver", function(Require)
     local GameModules = Require("Bridge/GameModules")
@@ -2114,65 +2389,6 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
         }
     end
 
-    function GoalTargetSolver:ComputePlacementPoint(mouth, placement, enemyGoalkeeper, startPos)
-        if not mouth then
-            return nil
-        end
-        local radius = self._ball:GetBallRadius()
-        local latMargin = radius + 0.85
-        local vertMargin = radius + 0.65
-        local usableHalfW = math.max(0.5, mouth.HalfWidth - latMargin)
-        local minY = mouth.BottomY + radius + 0.25
-        local maxY = math.max(minY + 0.5, mouth.TopY - vertMargin)
-        local midY = (minY + maxY) * 0.5
-
-        local sideSign = 1
-        local targetY = minY
-
-        if placement == "TopLeft" then
-            sideSign = -1
-            targetY = maxY
-        elseif placement == "TopRight" then
-            sideSign = 1
-            targetY = maxY
-        elseif placement == "BottomLeft" then
-            sideSign = -1
-            targetY = minY
-        elseif placement == "BottomRight" then
-            sideSign = 1
-            targetY = minY
-        elseif placement == "CenterLow" then
-            sideSign = 0
-            targetY = minY
-        elseif placement == "CenterHigh" then
-            sideSign = 0
-            targetY = maxY
-        else
-            -- SmartCorner: aim opposite to where enemy GK is standing/moving
-            if enemyGoalkeeper and enemyGoalkeeper.Position then
-                local dist = (mouth.Center - startPos).Magnitude
-                local estTime = math.clamp(dist / 95, 0.15, 0.75)
-                local predictedGkPos = enemyGoalkeeper.Position + flatVec(enemyGoalkeeper.Velocity) * (estTime * 0.45)
-                local gkLat = (predictedGkPos - mouth.Center):Dot(mouth.Lateral)
-                if math.abs(gkLat) < 0.75 then
-                    -- GK dead center: pick side opposite to GK lateral drift or default right
-                    local latVel = flatVec(enemyGoalkeeper.Velocity):Dot(mouth.Lateral)
-                    sideSign = (latVel >= 0) and -1 or 1
-                else
-                    sideSign = (gkLat >= 0) and -1 or 1
-                end
-                targetY = (dist <= 24) and minY or (minY + (maxY - minY) * 0.78)
-            else
-                local dist = (mouth.Center - startPos).Magnitude
-                sideSign = 1
-                targetY = (dist <= 24) and minY or midY
-            end
-        end
-
-        local worldPos = mouth.Center + mouth.Lateral * (usableHalfW * sideSign)
-        return Vector3.new(worldPos.X, targetY, worldPos.Z)
-    end
-
     function GoalTargetSolver:GetActiveBarricadeParts()
         local strikes = GameModules.Get(GameModules.Paths.BarricadeStrikes)
         if strikes and type(strikes.GetReplicatedBoundaryParts) == "function" then
@@ -2184,37 +2400,189 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
         return {}
     end
 
-    function GoalTargetSolver:CheckLaneObstruction(startPos, targetPos, enemies, barricades)
-        local laneVec = targetPos - startPos
-        local laneDist = laneVec.Magnitude
-        if laneDist <= 1e-4 then
-            return false, nil
+    function GoalTargetSolver:_findEffectiveEnemyGoalkeeper(mouth, actorsSnapshot)
+        if actorsSnapshot and actorsSnapshot.EnemyGoalkeeper then
+            return actorsSnapshot.EnemyGoalkeeper
         end
-        local laneDir = laneVec / laneDist
-
-        -- Check Barricades first
-        for _, part in ipairs(barricades or {}) do
-            if part and part.Parent and part:IsA("BasePart") then
-                local localStart = part.CFrame:PointToObjectSpace(startPos)
-                local localEnd = part.CFrame:PointToObjectSpace(targetPos)
-                local distToBox, t = segmentPointDistance(localStart, localEnd, Vector3.new(0, 0, 0))
-                local halfDiag = part.Size.Magnitude * 0.5
-                if distToBox <= halfDiag + 1.0 and t > 0.02 and t < 0.98 then
-                    return true, "Barricade", part.Position
-                end
-            end
-        end
-
-        -- Check enemy defenders (skip GK if right on the goal line; we care about field blockers or GK close rush)
-        for _, enemy in ipairs(enemies or {}) do
+        -- Fallback: find any opposing player standing near the goal mouth (in case attribute flickered)
+        local bestGk = nil
+        local bestDist = 26
+        for _, enemy in ipairs((actorsSnapshot and actorsSnapshot.Enemies) or {}) do
             if not enemy.IsRagdolled then
-                local checkEnd = startPos + laneDir * math.min(laneDist, 42)
-                local d, t = segmentPointDistance(startPos, checkEnd, enemy.Position)
-                local hitRadius = enemy.IsGoalkeeper and 3.4 or 2.85
-                if d <= hitRadius and t > 0.03 and t < 0.96 then
-                    return true, enemy.IsGoalkeeper and "Goalkeeper" or "Defender", enemy.Position
+                local d = (enemy.Position - mouth.Center).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestGk = enemy
                 end
             end
+        end
+        return bestGk
+    end
+
+    function GoalTargetSolver:_buildTargetCandidates(mouth, placement, enemyGk, startPos)
+        local radius = self._ball:GetBallRadius()
+        local latMargin = radius + 1.05
+        local topMargin = radius + 0.85
+        local usableHalfW = math.max(0.6, mouth.HalfWidth - latMargin)
+        local minY = mouth.BottomY + radius + 0.45
+        local maxY = math.max(minY + 0.6, mouth.TopY - topMargin)
+        local spanY = maxY - minY
+        local highY = minY + spanY * 0.84
+        local midHighY = minY + spanY * 0.58
+        local dist = (mouth.Center - startPos).Magnitude
+
+        local function makePoint(latFrac, yVal, label)
+            local wp = mouth.PlanePosition + mouth.Lateral * (usableHalfW * latFrac)
+            return {
+                Position = Vector3.new(wp.X, yVal, wp.Z),
+                LatFrac = latFrac,
+                Label = label,
+            }
+        end
+
+        if placement == "TopLeft" then
+            return { makePoint(-0.92, highY, "TopLeft") }
+        elseif placement == "TopRight" then
+            return { makePoint(0.92, highY, "TopRight") }
+        elseif placement == "BottomLeft" then
+            return { makePoint(-0.92, minY, "BottomLeft") }
+        elseif placement == "BottomRight" then
+            return { makePoint(0.92, minY, "BottomRight") }
+        elseif placement == "CenterLow" then
+            return { makePoint(0, minY, "CenterLow") }
+        elseif placement == "CenterHigh" then
+            return { makePoint(0, highY, "CenterHigh") }
+        elseif placement == "SmartCorner" then
+            local sideSign = 1
+            if enemyGk and enemyGk.Position then
+                local gkLat = (enemyGk.Position - mouth.Center):Dot(mouth.Lateral)
+                if math.abs(gkLat) < 0.75 then
+                    local latVel = flatVec(enemyGk.Velocity):Dot(mouth.Lateral)
+                    sideSign = (latVel >= 0) and -1 or 1
+                else
+                    sideSign = (gkLat >= 0) and -1 or 1
+                end
+            end
+            local ty = (dist <= 22) and minY or highY
+            return {
+                makePoint(0.92 * sideSign, ty, "SmartCorner"),
+                makePoint(-0.92 * sideSign, highY, "AltCorner"),
+            }
+        end
+
+        -- "AntiGK" (Default): Generate full goal-mouth grid and rank against GK dive envelope
+        return {
+            makePoint(-0.94, highY, "TopLeft"),
+            makePoint(0.94, highY, "TopRight"),
+            makePoint(-0.94, midHighY, "MidLeft"),
+            makePoint(0.94, midHighY, "MidRight"),
+            makePoint(-0.94, minY, "BottomLeft"),
+            makePoint(0.94, minY, "BottomRight"),
+            makePoint(0, highY, "CenterTop"),
+        }
+    end
+
+    function GoalTargetSolver:_evaluateGKSaveMargin(crossPos, crossTime, now, mouth, enemyGk)
+        if not enemyGk or not enemyGk.Position or enemyGk.IsRagdolled or enemyGk.IsStunned then
+            return 30.0
+        end
+        local flightSec = math.max(0.05, (crossTime or (now + 0.4)) - now)
+        local gkVel = flatVec(enemyGk.Velocity)
+        -- Predict GK momentum/drift over early flight reaction
+        local predGkPos = enemyGk.Position + gkVel * math.min(flightSec * 0.55, 0.42)
+
+        local gkLat = (predGkPos - mouth.PlanePosition):Dot(mouth.Lateral)
+        local crossLat = (crossPos - mouth.PlanePosition):Dot(mouth.Lateral)
+        local latGap = math.abs(crossLat - gkLat)
+
+        local gkDepth = (predGkPos - mouth.PlanePosition):Dot(mouth.Forward)
+        local crossHeight = crossPos.Y - predGkPos.Y
+
+        -- Penalize shooting directly into GK body or low lane when GK is centered
+        local diveMod = GameModules.Get(GameModules.Paths.GoalkeeperDive)
+        local maxSaveHeight = (diveMod and diveMod.Constants and diveMod.Constants.MaximumSaveHeight) or 9.5
+
+        -- Effective lateral dive reach scales with flight time
+        local gkMoveReach = math.min(flightSec, 0.65) * 22
+        local effectiveGap = latGap - (gkMoveReach * 0.45)
+
+        -- Vertical penalty: high shots above 6.5 studs are much harder to reach unless GK dives early
+        local heightBonus = 0
+        if crossHeight > 5.5 then
+            heightBonus = (crossHeight - 5.5) * 1.15
+        end
+        if crossHeight > maxSaveHeight + 2.2 then
+            heightBonus = heightBonus + 4.0
+        end
+
+        -- Bonus if GK is far off their line (chip / corner bypass)
+        local depthBonus = 0
+        if gkDepth > 12 then
+            depthBonus = (gkDepth - 12) * 0.35
+        end
+
+        -- Penalty if ball passes right through GK's standing/rushing body plane
+        local bodyDist = (flatVec(crossPos) - flatVec(predGkPos)).Magnitude
+        if bodyDist < 4.5 and crossHeight < 7.0 then
+            effectiveGap = effectiveGap - 6.0
+        end
+
+        return effectiveGap + heightBonus + depthBonus
+    end
+
+    function GoalTargetSolver:CheckTrajectoryObstruction(startPos, virtualState, boundaryWorld, goalPart, crossingTime, enemies, barricades)
+        local physics = GameModules.Get(GameModules.Paths.BallPhysics)
+        local startT = virtualState.StartedAt or self._ball:GetServerTime()
+        local endT = crossingTime or (startT + 1.4)
+        local span = math.clamp(endT - startT, 0.08, 1.8)
+        local steps = math.max(4, math.min(16, math.floor(span / 0.06)))
+        local scratch = {}
+
+        local prevPos = startPos
+        for i = 1, steps do
+            local t = startT + (span * i / steps)
+            local curPos = prevPos
+            if physics and type(physics.GetStateAtTime) == "function" then
+                local ok, st = pcall(physics.GetStateAtTime, virtualState, t, boundaryWorld, scratch)
+                if ok and st and st.Position then
+                    curPos = st.Position
+                end
+            else
+                curPos = startPos + virtualState.Velocity * (t - startT)
+            end
+
+            -- Check barricades along segment
+            for _, part in ipairs(barricades or {}) do
+                if part and part.Parent and part:IsA("BasePart") then
+                    local localStart = part.CFrame:PointToObjectSpace(prevPos)
+                    local localEnd = part.CFrame:PointToObjectSpace(curPos)
+                    local d = segmentPointDistance(localStart, localEnd, Vector3.new(0, 0, 0))
+                    if d <= part.Size.Magnitude * 0.5 + 0.8 then
+                        return true, "Barricade", part.Position
+                    end
+                end
+            end
+
+            -- Check field defenders (exclude GK near goal line; GK is handled by SaveMargin)
+            for _, enemy in ipairs(enemies or {}) do
+                if not enemy.IsRagdolled and not enemy.IsGoalkeeper then
+                    local d = segmentPointDistance(prevPos, curPos, enemy.Position)
+                    if d <= 2.9 then
+                        return true, "Defender", enemy.Position
+                    end
+                elseif enemy.IsGoalkeeper and not enemy.IsRagdolled then
+                    -- Only count GK as physical blocker if GK is rushing very close to shooter
+                    local distToShooter = (enemy.Position - startPos).Magnitude
+                    if distToShooter <= 16 then
+                        local d = segmentPointDistance(prevPos, curPos, enemy.Position)
+                        if d <= 3.1 then
+                            return true, "Goalkeeper", enemy.Position
+                        end
+                    end
+                end
+            end
+
+            prevPos = curPos
         end
 
         return false, nil, nil
@@ -2244,8 +2612,8 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
     function GoalTargetSolver:EvaluateShotZone(startPos, goalMouth, actorsSnapshot, config)
         local dist = (goalMouth.Center - startPos).Magnitude
         local hardCap = math.min(config.HardCapDistance or 100, 100)
-        local minDist = config.MinShootDistance or 18
-        local maxDist = math.min(config.MaxShootDistance or 65, hardCap)
+        local minDist = config.MinShootDistance or 16
+        local maxDist = math.min(config.MaxShootDistance or 68, hardCap)
         local quickSnapDist = config.QuickSnapDistance or 16
         local powerMul = self._player:GetPowerupMultiplier()
 
@@ -2270,13 +2638,12 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
             }
         end
 
-        -- Smart Range Mode
-        local gk = actorsSnapshot and actorsSnapshot.EnemyGoalkeeper
+        local gk = self:_findEffectiveEnemyGoalkeeper(goalMouth, actorsSnapshot)
         local gkOutOfPosition = false
         if gk and gk.Position then
             local gkLat = math.abs((gk.Position - goalMouth.Center):Dot(goalMouth.Lateral))
             local gkDepth = (gk.Position - goalMouth.PlanePosition):Dot(goalMouth.Forward)
-            gkOutOfPosition = (gkLat > goalMouth.HalfWidth * 0.45) or (gkDepth > 14)
+            gkOutOfPosition = (gkLat > goalMouth.HalfWidth * 0.42) or (gkDepth > 13)
         else
             gkOutOfPosition = true
         end
@@ -2316,6 +2683,133 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
         }
     end
 
+    function GoalTargetSolver:_buildSyntheticAimRay(originPos, lookDir, baseRay)
+        local dir = lookDir.Unit
+        local camCF = CFrame.lookAt(originPos, originPos + dir * 25)
+        local fov = (baseRay and baseRay.CameraFieldOfView) or (workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView) or 70
+        local vp = (baseRay and baseRay.CameraViewportSize) or (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+        return {
+            Origin = originPos,
+            Direction = dir,
+            CameraCFrame = camCF,
+            CameraFieldOfView = fov,
+            CameraViewportSize = vp,
+            ScreenPosition = Vector2.new(0.5, 0.5),
+            IsAirborne = baseRay and baseRay.IsAirborne or nil,
+        }
+    end
+
+    function GoalTargetSolver:CalibrateAimRayForVelocity(char, chargeSeconds, startPos, reportedVel, boundaryWorld, goalPart, targetPos, curveVal, baseAimRay)
+        local cpv = GameModules.Get(GameModules.Paths.ChargePathVelocity)
+        local cmds = GameModules.Get(GameModules.Paths.ActionCommands)
+        local shootMod = GameModules.Get(GameModules.Paths.Shoot)
+        local lp = self._player:GetLocalPlayer()
+        local userId = lp and lp.UserId or nil
+        local myTeam = self._match:GetLocalTeamName()
+        local shotPassType = (cmds and cmds.PassTypes and cmds.PassTypes.Shot) or "Shot"
+
+        local rawDir = (targetPos - startPos)
+        if rawDir.Magnitude <= 1e-4 then
+            return self:_buildSyntheticAimRay(startPos - Vector3.new(0, 0, -10), Vector3.new(0, 0, -1), baseAimRay), rawDir, nil
+        end
+
+        local curCam = workspace.CurrentCamera
+        local camDist = curCam and math.clamp((startPos - curCam.CFrame.Position).Magnitude, 10, 26) or 16
+        local baseLook = rawDir.Unit
+
+        -- Start slightly lower in pitch because Shoot.GetVelocity adds upward ballistic arc
+        local yawOffset = 0
+        local pitchOffset = -0.05
+        local bestRay = nil
+        local bestVel = nil
+        local bestCross = nil
+        local bestErr = math.huge
+
+        local baseFlat = flatUnit(baseLook, Vector3.new(0, 0, -1))
+        local basePitch = math.asin(math.clamp(baseLook.Y, -0.95, 0.95))
+
+        for iter = 1, 4 do
+            local yawCF = CFrame.fromAxisAngle(Vector3.new(0, 1, 0), yawOffset)
+            local horiz = (yawCF * baseFlat).Unit
+            local p = math.clamp(basePitch + pitchOffset, -0.55, 0.85)
+            local testDir = (horiz * math.cos(p) + Vector3.new(0, math.sin(p), 0)).Unit
+            local camOrigin = startPos - testDir * camDist
+            local testRay = self:_buildSyntheticAimRay(camOrigin, testDir, baseAimRay)
+
+            local launchVel = nil
+            if cpv and type(cpv.GetLaunchVelocity) == "function" then
+                local ok, vel = pcall(
+                    cpv.GetLaunchVelocity,
+                    char,
+                    chargeSeconds,
+                    shotPassType,
+                    testRay,
+                    startPos,
+                    reportedVel,
+                    horiz,
+                    nil, -- nil targetPosition, matching exact ClientShoot behavior
+                    nil,
+                    boundaryWorld,
+                    0.05,
+                    curveVal
+                )
+                if ok and typeof(vel) == "Vector3" then
+                    launchVel = vel
+                end
+            end
+
+            if not launchVel then
+                break
+            end
+
+            local spin = Vector3.new(0, 0, 0)
+            if shootMod and type(shootMod.GetSpin) == "function" then
+                local sOk, sp = pcall(shootMod.GetSpin, char, launchVel, reportedVel, curveVal, chargeSeconds)
+                if sOk and typeof(sp) == "Vector3" then
+                    spin = sp
+                end
+            end
+
+            local vState = self._predictor:CreateVirtualState(startPos, launchVel, spin, userId, myTeam)
+            local crossPos, crossTime = self._predictor:GetGoalCrossing(vState, boundaryWorld, goalPart, vState.StartedAt, 2.4)
+
+            if crossPos then
+                local err = (crossPos - targetPos).Magnitude
+                if err < bestErr then
+                    bestErr = err
+                    bestRay = testRay
+                    bestVel = launchVel
+                    bestCross = { Position = crossPos, Time = crossTime, Spin = spin, VirtualState = vState }
+                end
+                if err <= 0.45 then
+                    break
+                end
+
+                -- Feedback correction in yaw & pitch
+                local toGoal = (targetPos - startPos)
+                local toCross = (crossPos - startPos)
+                local goalFlat = flatUnit(toGoal, horiz)
+                local crossFlat = flatUnit(toCross, horiz)
+                local dYaw = math.atan2(crossFlat:Cross(goalFlat).Y, math.clamp(crossFlat:Dot(goalFlat), -1, 1))
+                local horizDist = math.max(flatVec(toGoal).Magnitude, 1)
+                local dPitch = math.atan2(targetPos.Y - crossPos.Y, horizDist)
+
+                yawOffset = math.clamp(yawOffset + dYaw * 0.85, -0.7, 0.7)
+                pitchOffset = math.clamp(pitchOffset + dPitch * 0.85, -0.55, 0.55)
+            else
+                -- Missed goal box (too high or wide): lower pitch and nudge yaw back toward goal
+                if iter == 1 then
+                    pitchOffset = pitchOffset - 0.08
+                else
+                    pitchOffset = pitchOffset - 0.05
+                    yawOffset = yawOffset * 0.5
+                end
+            end
+        end
+
+        return bestRay, bestVel, bestCross
+    end
+
     function GoalTargetSolver:ComputeLaunchVelocity(char, chargeSeconds, targetPos, startPos, reportedVel, boundaryWorld, curve)
         local cpv = GameModules.Get(GameModules.Paths.ChargePathVelocity)
         local cmds = GameModules.Get(GameModules.Paths.ActionCommands)
@@ -2345,14 +2839,6 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
             )
             if ok and typeof(vel) == "Vector3" then
                 return vel, aimDir
-            end
-        end
-
-        local shootMod = GameModules.Get(GameModules.Paths.Shoot)
-        if shootMod and type(shootMod.GetTargetShotDirection) == "function" then
-            local ok, dir = pcall(shootMod.GetTargetShotDirection, startPos, targetPos, 105, Vector3.new(0, 0, 0), 1, 1, flatUnit(aimDir))
-            if ok and typeof(dir) == "Vector3" then
-                return dir * 105, dir
             end
         end
 
@@ -2390,13 +2876,9 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
         end
 
         local zoneInfo = self:EvaluateShotZone(startPos, mouth, actorsSnapshot, config)
-        local targetPos = self:ComputePlacementPoint(mouth, config.ShotPlacement or "SmartCorner", actorsSnapshot.EnemyGoalkeeper, startPos)
-        if not targetPos then
-            return nil
-        end
-
+        local enemyGk = self:_findEffectiveEnemyGoalkeeper(mouth, actorsSnapshot)
+        local candidates = self:_buildTargetCandidates(mouth, config.ShotPlacement or "AntiGK", enemyGk, startPos)
         local barricades = self:GetActiveBarricadeParts()
-        local blocked, blockKind = self:CheckLaneObstruction(startPos, targetPos, actorsSnapshot.Enemies, barricades)
 
         local chargeConsts = self:GetShotChargeConstants()
         local minC = chargeConsts.MinimumReleaseSeconds or chargeConsts.MinimumChargeSeconds or 0.08
@@ -2404,15 +2886,13 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
 
         local chargeSeconds = maxC
         if config.PowerMode == "Manual" then
-            local alpha = math.clamp((config.ManualPowerPercent or 95) / 100, 0.05, 1)
+            local alpha = math.clamp((config.ManualPowerPercent or 96) / 100, 0.05, 1)
             chargeSeconds = minC + (maxC - minC) * alpha
         elseif config.PowerMode == "Adaptive" then
-            if blockKind == "Barricade" then
-                chargeSeconds = maxC -- Full power breaks barricades
-            elseif zoneInfo.RecommendedMode == "QuickSnap" then
-                chargeSeconds = minC + (maxC - minC) * 0.25
-            elseif zoneInfo.Distance <= 35 then
-                chargeSeconds = minC + (maxC - minC) * 0.72
+            if zoneInfo.RecommendedMode == "QuickSnap" then
+                chargeSeconds = minC + (maxC - minC) * 0.42
+            elseif zoneInfo.Distance <= 32 then
+                chargeSeconds = minC + (maxC - minC) * 0.78
             else
                 chargeSeconds = maxC
             end
@@ -2424,65 +2904,123 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
         local canCurve = curvedEnabled and type(curvedEnabled.IsEnabled) == "function" and curvedEnabled.IsEnabled()
 
         local curveList = { 0 }
-        if canCurve and config.AutoCurveBypass and (blocked or actorsSnapshot.EnemyGoalkeeper) then
-            curveList = { 0, -0.65, 0.65, -1, 1 }
+        if canCurve and config.AutoCurveBypass then
+            curveList = { 0, -0.55, 0.55, -0.95, 0.95 }
         end
 
-        local bestSolution = nil
         local shootMod = GameModules.Get(GameModules.Paths.Shoot)
         local lp = self._player:GetLocalPlayer()
         local userId = lp and lp.UserId or nil
         local myTeam = self._match:GetLocalTeamName()
+        local now = self._ball:GetServerTime()
+        local baseAimRay = self._player:GetReticleAimRay()
 
-        for _, curveVal in ipairs(curveList) do
-            local launchVel, aimDir = self:ComputeLaunchVelocity(char, chargeSeconds, targetPos, startPos, reportedVel, boundaryWorld, curveVal)
-            local spin = Vector3.new(0, 0, 0)
-            if shootMod and type(shootMod.GetSpin) == "function" then
-                local sOk, sp = pcall(shootMod.GetSpin, char, launchVel, reportedVel, curveVal, chargeSeconds)
-                if sOk and typeof(sp) == "Vector3" then
-                    spin = sp
+        local bestSolution = nil
+        local bestScore = -math.huge
+
+        for _, cand in ipairs(candidates) do
+            for _, curveVal in ipairs(curveList) do
+                local launchVel, aimDir = self:ComputeLaunchVelocity(char, chargeSeconds, cand.Position, startPos, reportedVel, boundaryWorld, curveVal)
+                local spin = Vector3.new(0, 0, 0)
+                if shootMod and type(shootMod.GetSpin) == "function" then
+                    local sOk, sp = pcall(shootMod.GetSpin, char, launchVel, reportedVel, curveVal, chargeSeconds)
+                    if sOk and typeof(sp) == "Vector3" then
+                        spin = sp
+                    end
                 end
-            end
 
-            local virtualState = self._predictor:CreateVirtualState(startPos, launchVel, spin, userId, myTeam)
-            local crossPos, crossTime = self._predictor:GetGoalCrossing(virtualState, boundaryWorld, goalPart, virtualState.StartedAt, 2.5)
+                local virtualState = self._predictor:CreateVirtualState(startPos, launchVel, spin, userId, myTeam)
+                local crossPos, crossTime = self._predictor:GetGoalCrossing(virtualState, boundaryWorld, goalPart, virtualState.StartedAt, 2.5)
 
-            if crossPos then
-                local curveBlocked = false
-                if curveVal == 0 and blocked and blockKind ~= "Barricade" then
-                    curveBlocked = true
-                end
-                if not curveBlocked then
-                    bestSolution = {
-                        GoalPart = goalPart,
-                        GoalMouth = mouth,
-                        TargetPosition = targetPos,
-                        LaunchPosition = startPos,
-                        AimDirection = aimDir,
-                        LaunchVelocity = launchVel,
-                        Spin = spin,
-                        Curve = curveVal,
-                        ChargeSeconds = chargeSeconds,
-                        MaxChargeSeconds = maxC,
-                        PowerAlpha = clamp01((chargeSeconds - minC) / math.max(maxC - minC, 0.01)),
-                        CrossingPosition = crossPos,
-                        CrossingTime = crossTime,
-                        Zone = zoneInfo,
-                        Blocked = false,
-                        BlockKind = blockKind,
-                        VirtualState = virtualState,
-                    }
-                    break
+                if crossPos then
+                    local blocked, blockKind = self:CheckTrajectoryObstruction(
+                        startPos,
+                        virtualState,
+                        boundaryWorld,
+                        goalPart,
+                        crossTime,
+                        actorsSnapshot.Enemies,
+                        barricades
+                    )
+
+                    local gkMargin = self:_evaluateGKSaveMargin(crossPos, crossTime, now, mouth, enemyGk)
+                    local score = gkMargin
+                    if blocked then
+                        score = score - (blockKind == "Barricade" and 60 or 45)
+                    end
+                    if curveVal == 0 then
+                        score = score + 0.6 -- prefer clean straight shot if margin is equal
+                    end
+
+                    if score > bestScore then
+                        bestScore = score
+                        bestSolution = {
+                            GoalPart = goalPart,
+                            GoalMouth = mouth,
+                            TargetPosition = cand.Position,
+                            TargetLabel = cand.Label,
+                            LaunchPosition = startPos,
+                            AimDirection = aimDir,
+                            LaunchVelocity = launchVel,
+                            Spin = spin,
+                            Curve = curveVal,
+                            ChargeSeconds = chargeSeconds,
+                            MaxChargeSeconds = maxC,
+                            PowerAlpha = clamp01((chargeSeconds - minC) / math.max(maxC - minC, 0.01)),
+                            CrossingPosition = crossPos,
+                            CrossingTime = crossTime,
+                            Zone = zoneInfo,
+                            Blocked = blocked,
+                            BlockKind = blockKind,
+                            GKSaveMargin = gkMargin,
+                            IsGKReachable = (enemyGk ~= nil) and (gkMargin < (config.AntiGKMinMarginStuds or 5.5)),
+                            VirtualState = virtualState,
+                            CalibratedAimRay = nil,
+                        }
+                    end
                 end
             end
         end
 
-        if not bestSolution then
-            local fallbackVel, fallbackAim = self:ComputeLaunchVelocity(char, chargeSeconds, targetPos, startPos, reportedVel, boundaryWorld, 0)
+        if bestSolution then
+            -- Calibrate synthetic AimRay so ClientShoot's Reticle + EndpointAim hits bestSolution.TargetPosition
+            local calRay, calVel, calCross = self:CalibrateAimRayForVelocity(
+                char,
+                bestSolution.ChargeSeconds,
+                startPos,
+                reportedVel,
+                boundaryWorld,
+                goalPart,
+                bestSolution.TargetPosition,
+                bestSolution.Curve,
+                baseAimRay
+            )
+            if calRay then
+                bestSolution.CalibratedAimRay = calRay
+                if calVel then
+                    bestSolution.LaunchVelocity = calVel
+                end
+                if calCross then
+                    bestSolution.CrossingPosition = calCross.Position
+                    bestSolution.CrossingTime = calCross.Time
+                    bestSolution.Spin = calCross.Spin
+                    bestSolution.VirtualState = calCross.VirtualState
+                end
+            else
+                bestSolution.CalibratedAimRay = self:_buildSyntheticAimRay(
+                    startPos - bestSolution.AimDirection * 14,
+                    bestSolution.AimDirection,
+                    baseAimRay
+                )
+            end
+        else
+            local fallbackPos = candidates[1] and candidates[1].Position or mouth.Center
+            local fallbackVel, fallbackAim = self:ComputeLaunchVelocity(char, chargeSeconds, fallbackPos, startPos, reportedVel, boundaryWorld, 0)
             bestSolution = {
                 GoalPart = goalPart,
                 GoalMouth = mouth,
-                TargetPosition = targetPos,
+                TargetPosition = fallbackPos,
+                TargetLabel = "Fallback",
                 LaunchPosition = startPos,
                 AimDirection = fallbackAim,
                 LaunchVelocity = fallbackVel,
@@ -2494,9 +3032,12 @@ LouisHub.Define("Engine/GoalTargetSolver", function(Require)
                 CrossingPosition = nil,
                 CrossingTime = nil,
                 Zone = zoneInfo,
-                Blocked = blocked,
-                BlockKind = blockKind,
+                Blocked = true,
+                BlockKind = "NoPath",
+                GKSaveMargin = 0,
+                IsGKReachable = true,
                 VirtualState = nil,
+                CalibratedAimRay = self:_buildSyntheticAimRay(startPos - fallbackAim * 14, fallbackAim, baseAimRay),
             }
         end
 
@@ -2598,7 +3139,6 @@ LouisHub.Define("Engine/VolleyAnalyzer", function(Require)
             end
         end
 
-        -- Check if this is our own RainbowFlick falling down
         local isOwnFlickReady = false
         if ballSnap.State then
             local cmds = GameModules.Get(GameModules.Paths.ActionCommands)
@@ -2710,7 +3250,32 @@ LouisHub.Define("Engine/PassLaneAnalyzer", function(Require)
                 if dist > 2 and dist <= maxDist then
                     local dir = toMate.Unit
                     local aimAlign = math.clamp((camLook:Dot(flatUnit(dir, camLook)) + 1) * 0.5, 0, 1)
-                    local blocked, blockKind = self._goalSolver:CheckLaneObstruction(myPos, mate.Position, actorsSnapshot.Enemies, barricades)
+
+                    -- Straight-line lane obstruction check
+                    local blocked = false
+                    local blockKind = nil
+                    for _, part in ipairs(barricades) do
+                        if part and part.Parent and part:IsA("BasePart") then
+                            local d = segmentPointDistance(part.CFrame:PointToObjectSpace(myPos), part.CFrame:PointToObjectSpace(mate.Position), Vector3.new(0, 0, 0))
+                            if d <= part.Size.Magnitude * 0.5 + 0.8 then
+                                blocked = true
+                                blockKind = "Barricade"
+                                break
+                            end
+                        end
+                    end
+                    if not blocked then
+                        for _, enemy in ipairs(actorsSnapshot.Enemies or {}) do
+                            if not enemy.IsRagdolled then
+                                local d, t = segmentPointDistance(myPos, mate.Position, enemy.Position)
+                                if d <= 2.9 and t > 0.04 and t < 0.96 then
+                                    blocked = true
+                                    blockKind = "Defender"
+                                    break
+                                end
+                            end
+                        end
+                    end
 
                     local progressScore = 0.5
                     if oppGoalPos then
@@ -2755,19 +3320,41 @@ LouisHub.Define("Engine/PassLaneAnalyzer", function(Require)
 end)
 
 --============================================================================
--- MODULE: Engine/TackleAnalyzer (Counter-Dribble Threat & Tackle Reach)
+-- MODULE: Engine/TackleAnalyzer (TackleStarted Events + Swept Corridor CPA)
 --============================================================================
 LouisHub.Define("Engine/TackleAnalyzer", function(Require)
+    local Janitor = Require("Core/Janitor")
     local GameModules = Require("Bridge/GameModules")
 
     local TackleAnalyzer = {}
     TackleAnalyzer.__index = TackleAnalyzer
 
-    function TackleAnalyzer.new(playerBridge, ballBridge)
+    function TackleAnalyzer.new(playerBridge, ballBridge, matchBridge)
         return setmetatable({
+            _janitor = Janitor.new(),
             _player = playerBridge,
             _ball = ballBridge,
+            _match = matchBridge,
+            _activeTackles = {},
+            _lastThreat = nil,
         }, TackleAnalyzer)
+    end
+
+    function TackleAnalyzer:Start()
+        self._janitor:Add(self._ball.PresentationEvent:Connect(function(evt)
+            if evt.EventType == "TackleStarted" and type(evt.UserId) == "number" then
+                local st = GameModules.Get(GameModules.Paths.SlideTackle)
+                local totalMotion = (st and st.Constants and st.Constants.TotalMotionSeconds) or 1.4
+                local startedAt = evt.StartedAt or self._ball:GetServerTime()
+                self._activeTackles[evt.UserId] = {
+                    UserId = evt.UserId,
+                    AimDirection = flatUnit(evt.AimDirection, nil),
+                    StartedAt = startedAt,
+                    DurationSeconds = evt.DurationSeconds or totalMotion,
+                    ExpiresAt = os.clock() + totalMotion + 0.2,
+                }
+            end
+        end))
     end
 
     function TackleAnalyzer:GetReachLimits()
@@ -2777,48 +3364,176 @@ LouisHub.Define("Engine/TackleAnalyzer", function(Require)
         return minR, maxR
     end
 
+    function TackleAnalyzer:_computeSafeEvadeDirection(myPos, tackleOrigin, tackleDir, actorsSnapshot)
+        local perpRight = Vector3.new(-tackleDir.Z, 0, tackleDir.X)
+        local perpLeft = -perpRight
+
+        local oppGoals = self._match and self._match:GetOpposingGoalParts() or {}
+        local oppGoalPos = oppGoals[1] and oppGoals[1].Position or nil
+        local forwardGoalDir = oppGoalPos and flatUnit(oppGoalPos - myPos, nil) or nil
+
+        -- Check which side of the tackle line we are already on
+        local relFromLine = flatVec(myPos - tackleOrigin)
+        local sideBias = relFromLine:Dot(perpRight)
+
+        local candidates = {
+            perpRight,
+            perpLeft,
+            (perpRight - tackleDir * 0.45).Unit,
+            (perpLeft - tackleDir * 0.45).Unit,
+            (perpRight + tackleDir * 0.35).Unit,
+            (perpLeft + tackleDir * 0.35).Unit,
+        }
+
+        local bw = self._ball:GetChargeBoundaryWorld()
+        local physics = GameModules.Get(GameModules.Paths.BallPhysics)
+
+        local bestDir = perpRight
+        local bestScore = -math.huge
+
+        for _, dir in ipairs(candidates) do
+            local score = 0
+            local destPos = myPos + dir * 10
+
+            -- 1. Move away from the tackler's centerline
+            if sideBias >= 0 then
+                score = score + dir:Dot(perpRight) * 5.0
+            else
+                score = score + dir:Dot(perpLeft) * 5.0
+            end
+
+            -- 2. Avoid moving into the tackler's forward path
+            local toTackler = flatUnit(tackleOrigin - myPos, tackleDir)
+            score = score - math.max(0, dir:Dot(toTackler)) * 4.5
+
+            -- 3. Avoid nearby enemies
+            for _, enemy in ipairs((actorsSnapshot and actorsSnapshot.Enemies) or {}) do
+                if not enemy.IsRagdolled then
+                    local d = (flatVec(destPos) - flatVec(enemy.Position)).Magnitude
+                    if d < 10 then
+                        score = score - (10 - d) * 1.4
+                    end
+                end
+            end
+
+            -- 4. Stay inside field boundaries
+            if bw and physics and type(physics.IsGroundPositionContained) == "function" then
+                local ok, inside = pcall(physics.IsGroundPositionContained, destPos, 1.5, bw)
+                if ok and not inside then
+                    score = score - 25
+                end
+            end
+
+            -- 5. Subtle attacking bias toward opposing goal
+            if forwardGoalDir then
+                score = score + dir:Dot(forwardGoalDir) * 2.0
+            end
+
+            if score > bestScore then
+                bestScore = score
+                bestDir = dir
+            end
+        end
+
+        return bestDir
+    end
+
     function TackleAnalyzer:FindIncomingTackleThreat(actorsSnapshot, triggerDistance, onlyFacingMe)
         if not self._ball:IsLocalOwner() then
+            self._lastThreat = nil
             return nil
         end
         local root = self._player:GetRoot()
         if not root then
+            self._lastThreat = nil
             return nil
         end
 
-        local myPos = root.Position
-        local maxDist = triggerDistance or 18
-        local bestThreat = nil
-        local bestDist = math.huge
+        local st = GameModules.Get(GameModules.Paths.SlideTackle)
+        local hs = GameModules.Get(GameModules.Paths.HitboxSettings)
+        local hitboxDelay = (st and st.Constants and st.Constants.HitboxDelaySeconds) or 0.18
+        local hitboxDur = (st and st.Constants and st.Constants.HitboxSeconds) or 0.72
+        local tackleHalfWidth = (hs and hs.SlideTackle and hs.SlideTackle.Size and hs.SlideTackle.Size.X * 0.5) or 2.6
+        local tackleReach = (st and st.Constants and st.Constants.Distance) or 22
 
-        for _, enemy in ipairs(actorsSnapshot.Enemies or {}) do
-            if enemy.IsSliding and not (enemy.IsRagdolled or enemy.IsStunned) then
+        local now = os.clock()
+        local serverNow = self._ball:GetServerTime()
+        for uid, rec in pairs(self._activeTackles) do
+            if now > rec.ExpiresAt then
+                self._activeTackles[uid] = nil
+            end
+        end
+
+        local myPos = root.Position
+        local myVel = self._player:GetFlatVelocity()
+        local myFuturePos = myPos + myVel * 0.12
+        local maxDist = triggerDistance or 17
+
+        local bestThreat = nil
+        local bestPriority = math.huge
+
+        for _, enemy in ipairs((actorsSnapshot and actorsSnapshot.Enemies) or {}) do
+            local rec = enemy.UserId and self._activeTackles[enemy.UserId] or nil
+            local isSliding = enemy.IsSliding or (rec ~= nil)
+            if isSliding and not (enemy.IsRagdolled or enemy.IsStunned) then
                 local delta = flatVec(myPos - enemy.Position)
                 local dist = delta.Magnitude
-                if dist <= maxDist and dist < bestDist then
-                    local facingOk = true
-                    if onlyFacingMe then
-                        local dirToMe = dist > 1e-4 and (delta / dist) or Vector3.new(0, 0, -1)
-                        local enemyMoveDir = flatUnit(enemy.Velocity, nil)
-                        if not enemyMoveDir and enemy.Root then
-                            enemyMoveDir = flatUnit(enemy.Root.CFrame.LookVector, dirToMe)
+                if dist <= maxDist then
+                    -- Determine active tackle timing phase
+                    local elapsed = rec and (serverNow - rec.StartedAt) or (hitboxDelay * 0.6)
+                    local inActiveDanger = elapsed <= (hitboxDelay + hitboxDur + 0.08)
+
+                    if inActiveDanger then
+                        local tackleDir = (rec and rec.AimDirection)
+                            or flatUnit(enemy.Velocity, nil)
+                            or (enemy.Root and flatUnit(enemy.Root.CFrame.LookVector, nil))
+                            or flatUnit(delta, Vector3.new(0, 0, -1))
+
+                        local dirToMe = dist > 1e-4 and (delta / dist) or tackleDir
+                        local facingDot = tackleDir:Dot(dirToMe)
+
+                        local facingOk = (not onlyFacingMe) or (facingDot >= 0.35) or (dist <= 6.5)
+                        if facingOk then
+                            -- Swept corridor CPA check
+                            local remainingLen = math.clamp(tackleReach * (1 - math.max(0, elapsed - hitboxDelay) / math.max(hitboxDur, 0.1)) + 4, 6, tackleReach + 6)
+                            local segEnd = flatVec(enemy.Position) + tackleDir * remainingLen
+                            local cpaNow = segmentPointDistance(flatVec(enemy.Position), segEnd, flatVec(myPos))
+                            local cpaFuture = segmentPointDistance(flatVec(enemy.Position), segEnd, flatVec(myFuturePos))
+                            local minCpa = math.min(cpaNow, cpaFuture)
+
+                            local corridorMargin = tackleHalfWidth + 2.85
+                            if minCpa <= corridorMargin or dist <= 7.5 then
+                                -- Avoid dodging too early during startup when tackler can still steer 4.71 rad/s unless already close
+                                local tooEarlyStartup = (elapsed < hitboxDelay * 0.45) and (dist > 10.5)
+                                if not tooEarlyStartup then
+                                    local evadeDir = self:_computeSafeEvadeDirection(myPos, enemy.Position, tackleDir, actorsSnapshot)
+                                    local priority = dist + minCpa * 0.6
+                                    if priority < bestPriority then
+                                        bestPriority = priority
+                                        bestThreat = {
+                                            Enemy = enemy,
+                                            Distance = dist,
+                                            CPADistance = minCpa,
+                                            TackleDirection = tackleDir,
+                                            EvadeDirection = evadeDir,
+                                            IsFrontThreat = facingDot >= 0.65,
+                                            ElapsedSeconds = elapsed,
+                                        }
+                                    end
+                                end
+                            end
                         end
-                        if enemyMoveDir and enemyMoveDir:Dot(dirToMe) < 0.45 then
-                            facingOk = false
-                        end
-                    end
-                    if facingOk then
-                        bestDist = dist
-                        bestThreat = {
-                            Enemy = enemy,
-                            Distance = dist,
-                        }
                     end
                 end
             end
         end
 
+        self._lastThreat = bestThreat
         return bestThreat
+    end
+
+    function TackleAnalyzer:GetLastThreat()
+        return self._lastThreat
     end
 
     function TackleAnalyzer:EvaluateOffBallTackleTarget(actorsSnapshot)
@@ -2836,7 +3551,7 @@ LouisHub.Define("Engine/TackleAnalyzer", function(Require)
         local targetKind = nil
 
         if ownerId then
-            for _, enemy in ipairs(actorsSnapshot.Enemies or {}) do
+            for _, enemy in ipairs((actorsSnapshot and actorsSnapshot.Enemies) or {}) do
                 if enemy.UserId == ownerId and not enemy.IsRagdolled then
                     targetPos = enemy.Position + flatVec(enemy.Velocity) * 0.15
                     targetKind = "EnemyCarrier"
@@ -2872,11 +3587,16 @@ LouisHub.Define("Engine/TackleAnalyzer", function(Require)
         }
     end
 
+    function TackleAnalyzer:Destroy()
+        clearTable(self._activeTackles)
+        self._janitor:Destroy()
+    end
+
     return TackleAnalyzer
 end)
 
 --============================================================================
--- MODULE: Engine/GoalkeeperAnalyzer (Pre-Shot Threat, 8-Way Dive & Clear Guard)
+-- MODULE: Engine/GoalkeeperAnalyzer (Exact PreShot + 8-Way DiveAssist)
 --============================================================================
 LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -2901,37 +3621,33 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
     end
 
     function GoalkeeperAnalyzer:Start()
-        local function handlePresentation(eventType, userId, passType, aimRay, chargeSec, kickDir, startedAt, ...)
-            if eventType == "KickChargeStarted" or eventType == "KickChargeUpdated" then
-                if type(userId) == "number" then
-                    self._activeCharges[userId] = {
-                        UserId = userId,
-                        PassType = passType,
-                        AimRay = aimRay,
-                        ChargeSeconds = chargeSec or 0,
-                        KickDirection = kickDir,
-                        StartedAt = startedAt or os.clock(),
-                        UpdatedAt = os.clock(),
-                    }
-                end
-            elseif eventType == "KickChargeCanceled" or eventType == "KickReleased" then
-                if type(userId) == "number" then
-                    self._activeCharges[userId] = nil
-                end
+        self._janitor:Add(self._ball.PresentationEvent:Connect(function(evt)
+            local et = evt.EventType
+            local uid = evt.UserId
+            if type(uid) ~= "number" then
+                return
             end
-        end
-
-        local teRemote = GameModules.GetRemote("Ball", "TackleEffect")
-        if teRemote and teRemote.OnClientEvent then
-            self._janitor:Connect(teRemote.OnClientEvent, handlePresentation, "GkTackleEffect")
-        end
-        local apRemote = GameModules.GetRemote("Ball", "ActionPresentationUpdate")
-        if apRemote and apRemote.OnClientEvent then
-            self._janitor:Connect(apRemote.OnClientEvent, handlePresentation, "GkActionPres")
-        end
+            if et == "KickChargeStarted" or et == "KickChargeUpdated" then
+                self._activeCharges[uid] = {
+                    UserId = uid,
+                    PassType = evt.PassType,
+                    AimDirection = evt.AimDirection,
+                    ChargeSeconds = evt.ChargeSeconds or 0,
+                    KickDirection = evt.KickDirection,
+                    Curve = evt.Curve,
+                    TargetPosition = evt.TargetPosition,
+                    IsBicycleKick = evt.IsBicycleKick,
+                    ExtraData = evt.ExtraData,
+                    StartedAt = evt.StartedAt or self._ball:GetServerTime(),
+                    UpdatedAt = os.clock(),
+                }
+            elseif et == "KickChargeCanceled" or et == "KickReleased" then
+                self._activeCharges[uid] = nil
+            end
+        end))
     end
 
-    function GoalkeeperAnalyzer:_evaluatePreShotThreat(defendedGoal, boundaryWorld, actorsSnapshot)
+    function GoalkeeperAnalyzer:_evaluatePreShotThreat(defendedGoal, boundaryWorld)
         local now = os.clock()
         local myTeam = self._match:GetLocalTeamName()
         local gkPred = GameModules.Get(GameModules.Paths.GoalkeeperPrediction)
@@ -2940,7 +3656,7 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
 
         local bestThreat = nil
         for uid, charge in pairs(self._activeCharges) do
-            if now - charge.UpdatedAt > 2.5 then
+            if now - charge.UpdatedAt > 2.4 then
                 self._activeCharges[uid] = nil
             else
                 local actor = actorsMod and actorsMod.GetByUserId and actorsMod.GetByUserId(uid) or nil
@@ -2948,12 +3664,19 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
                 if actor and (not myTeam or actorTeam ~= myTeam) then
                     local shotState = nil
                     if gkPred and type(gkPred.GetActorShotState) == "function" then
+                        local liveCharge = charge.ChargeSeconds or 0
+                        if charge.StartedAt then
+                            liveCharge = math.max(liveCharge, serverNow - charge.StartedAt)
+                        end
                         local cmd = {
                             Kind = "Kick",
                             PassType = charge.PassType,
-                            AimDirection = charge.AimRay,
+                            AimDirection = charge.AimDirection,
                             KickDirection = charge.KickDirection,
-                            ChargeSeconds = charge.ChargeSeconds,
+                            TargetPosition = charge.TargetPosition,
+                            ChargeSeconds = liveCharge,
+                            Curve = charge.Curve,
+                            IsBicycleKick = charge.IsBicycleKick,
                         }
                         local ok, st = pcall(gkPred.GetActorShotState, actor, cmd, nil, boundaryWorld)
                         if ok and st then
@@ -2983,6 +3706,186 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
         return bestThreat
     end
 
+    function GoalkeeperAnalyzer:_solveBestDive(state, boundaryWorld, root, camCF, serverNow, config, incomingThreat)
+        local diveMod = GameModules.Get(GameModules.Paths.GoalkeeperDive)
+        local diveAssist = GameModules.Get(GameModules.Paths.GoalkeeperDiveAssist)
+        local char = self._player:GetCharacter()
+        local fallbackLook = flatUnit(root.CFrame.LookVector, Vector3.new(0, 0, 1))
+        local myTeam = self._match:GetLocalTeamName()
+
+        if diveMod and diveAssist and type(diveAssist.FindFlightIntercept) == "function" then
+            local saveReach = (diveMod.Constants and diveMod.Constants.SaveReachStuds) or 3.5
+            local maxSaveHeight = (diveMod.Constants and diveMod.Constants.MaximumSaveHeight) or 9.5
+            local saveWindow = (diveMod.Constants and diveMod.Constants.SaveWindowSeconds) or 0.7
+            local diveDist = (type(diveMod.GetDistance) == "function" and char and diveMod.GetDistance(char))
+                or (diveMod.Constants and diveMod.Constants.Distance)
+                or 14
+
+            local bestScore = math.huge
+            local bestCandidate = nil
+
+            -- Build candidate directions: 8 canonical camera-relative dirs + direct vector to goal crossing
+            local candidates = {}
+            for _, dirName in ipairs(DIVE_NAMES) do
+                local worldDir = diveMod.GetWorldDirectionByName(dirName, camCF, fallbackLook)
+                table.insert(candidates, { Name = dirName, WorldDir = worldDir })
+            end
+            if incomingThreat and incomingThreat.CrossingPosition then
+                local directDir = flatUnit(incomingThreat.CrossingPosition - root.Position, nil)
+                if directDir then
+                    table.insert(candidates, { Name = "DIRECT", WorldDir = directDir })
+                end
+            end
+
+            for _, cand in ipairs(candidates) do
+                local ctx = {
+                    Distance = diveDist,
+                    ElapsedSeconds = 0,
+                    WarpedSeconds = 0,
+                    TravelScale = 1,
+                    GetVerticalOffset = function(t)
+                        return diveMod.GetVerticalTravel(t)
+                    end,
+                }
+                local okInt, intercept = pcall(
+                    diveAssist.FindFlightIntercept,
+                    state,
+                    boundaryWorld,
+                    root.CFrame,
+                    cand.WorldDir,
+                    serverNow,
+                    ctx
+                )
+
+                if okInt and intercept then
+                    -- Verify official GoalkeeperDiveAssist engagement & yaw block check
+                    local assistData = nil
+                    if type(diveAssist.GetAssist) == "function" then
+                        local okAs, as = pcall(diveAssist.GetAssist, state, boundaryWorld, root, cand.WorldDir, serverNow)
+                        if okAs and type(as) == "table" then
+                            assistData = as
+                            if type(diveAssist.DropBlockedLaunchYaw) == "function" then
+                                pcall(diveAssist.DropBlockedLaunchYaw, root, cand.WorldDir, assistData)
+                            end
+                        end
+                    end
+
+                    -- Score: lower effective miss = better; prefer directions where GetAssist engages
+                    local effMiss = intercept.MissDistance
+                    if assistData then
+                        effMiss = effMiss * 0.45
+                    end
+
+                    -- Check effective WorldDir after DropBlockedLaunchYaw
+                    local finalDir = cand.WorldDir
+                    if assistData and assistData.YawRadians and assistData.YawRadians ~= 0 and type(diveMod.RotateFlatDirection) == "function" then
+                        -- GoalkeeperRole passes cand.WorldDir; DiveAssist applies YawRadians internally
+                    end
+
+                    -- Prefer earliest reasonable intercept within save window
+                    local score = effMiss + intercept.OffsetSeconds * 1.2
+                    if score < bestScore then
+                        bestScore = score
+                        bestCandidate = {
+                            DirectionName = cand.Name,
+                            WorldDirection = finalDir,
+                            MissDistance = intercept.MissDistance,
+                            EffectiveMiss = effMiss,
+                            OffsetSeconds = intercept.OffsetSeconds,
+                            AssistActive = assistData ~= nil,
+                            AssistData = assistData,
+                            SaveWindowSeconds = saveWindow,
+                            IsLegalHeight = true,
+                            IsReachable = effMiss <= (config.MaxDiveMissStuds or 13),
+                            NeedsJump = false,
+                        }
+                    end
+                end
+            end
+
+            -- If no sample in dive window passed MaximumSaveHeight, check if a Jump can save it
+            if not bestCandidate and incomingThreat then
+                local crossYDelta = incomingThreat.CrossingPosition.Y - root.Position.Y
+                local toCross = flatVec(incomingThreat.CrossingPosition - root.Position)
+                local worldDir = toCross.Magnitude > 0.1 and toCross.Unit or fallbackLook
+                bestCandidate = {
+                    DirectionName = "HIGH",
+                    WorldDirection = worldDir,
+                    MissDistance = toCross.Magnitude,
+                    EffectiveMiss = toCross.Magnitude,
+                    OffsetSeconds = incomingThreat.ETA,
+                    AssistActive = false,
+                    SaveWindowSeconds = saveWindow,
+                    IsLegalHeight = false,
+                    IsReachable = toCross.Magnitude <= 12,
+                    NeedsJump = (crossYDelta > maxSaveHeight) and (crossYDelta <= 13.0),
+                }
+            elseif bestCandidate and incomingThreat and not bestCandidate.AssistActive then
+                -- Check if dive vertical + assist still falls short of very high ball
+                local t = bestCandidate.OffsetSeconds
+                local diveLift = diveMod.GetVerticalTravel(t)
+                local crossYDelta = incomingThreat.CrossingPosition.Y - (root.Position.Y + diveLift)
+                if crossYDelta > maxSaveHeight and bestCandidate.MissDistance > (saveReach + 3.5) then
+                    bestCandidate.IsLegalHeight = false
+                    bestCandidate.NeedsJump = (incomingThreat.CrossingPosition.Y - root.Position.Y) <= 13.0
+                end
+            end
+
+            if bestCandidate then
+                return bestCandidate
+            end
+        end
+
+        -- Check Volley-Locked Striker BodyAssist (when enemy striker is about to strike mid-air near box)
+        if config.UseVolleyBodyAssist and diveAssist and type(diveAssist.GetLockedStrikerBody) == "function" then
+            local okBody, body = pcall(diveAssist.GetLockedStrikerBody, state, root, function(_, actorChar)
+                return self._match:GetActorTeamName(actorChar) ~= myTeam
+            end)
+            if okBody and body and body.Position then
+                local toStriker = flatVec(body.Position - root.Position)
+                if toStriker.Magnitude > 0.5 and toStriker.Magnitude <= 18 then
+                    return {
+                        DirectionName = "BODY",
+                        WorldDirection = toStriker.Unit,
+                        MissDistance = toStriker.Magnitude,
+                        EffectiveMiss = toStriker.Magnitude * 0.5,
+                        OffsetSeconds = 0.18,
+                        AssistActive = true,
+                        SaveWindowSeconds = 0.7,
+                        IsLegalHeight = true,
+                        IsReachable = true,
+                        NeedsJump = false,
+                    }
+                end
+            end
+        end
+
+        -- Geometric fallback
+        if incomingThreat then
+            local toCross = flatVec(incomingThreat.CrossingPosition - root.Position)
+            local worldDir = toCross.Magnitude > 0.1 and toCross.Unit or fallbackLook
+            local relForward = worldDir:Dot(flatUnit(camCF.LookVector, fallbackLook))
+            local relRight = worldDir:Dot(flatUnit(camCF.RightVector, Vector3.new(1, 0, 0)))
+            local aimFacing = GameModules.Get(GameModules.Paths.AimFacing)
+            local dirName = (aimFacing and aimFacing.GetDirectionName) and aimFacing.GetDirectionName(relForward, relRight) or "F"
+            local crossY = incomingThreat.CrossingPosition.Y - root.Position.Y
+            return {
+                DirectionName = dirName,
+                WorldDirection = worldDir,
+                MissDistance = toCross.Magnitude,
+                EffectiveMiss = toCross.Magnitude,
+                OffsetSeconds = incomingThreat.ETA,
+                AssistActive = false,
+                SaveWindowSeconds = 0.7,
+                IsLegalHeight = crossY <= 10.5,
+                IsReachable = toCross.Magnitude <= 18,
+                NeedsJump = crossY > 10.5 and crossY <= 13.5,
+            }
+        end
+
+        return nil
+    end
+
     function GoalkeeperAnalyzer:Evaluate(config)
         if not self._match:IsGoalkeeper() then
             self._ownedSince = nil
@@ -3002,7 +3905,6 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
         local boundaryWorld = ballSnap.BoundaryWorld or self._ball:GetChargeBoundaryWorld()
         local now = os.clock()
 
-        -- Clear Guard possession timer
         if ballSnap.IsLocalOwner then
             if not self._ownedSince then
                 self._ownedSince = now
@@ -3038,25 +3940,22 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
             end
         end
 
-        -- Pre-shot threat from charging opponents
         local preShotThreat = nil
         if config.PreShotThreatAlert and boundaryWorld then
-            preShotThreat = self:_evaluatePreShotThreat(defendedGoal, boundaryWorld, actorsSnapshot)
+            preShotThreat = self:_evaluatePreShotThreat(defendedGoal, boundaryWorld)
         end
 
-        -- Live incoming ball threat & 8-Way Dive Advisor
         local incomingThreat = nil
         local diveAdvice = nil
 
         local state = ballSnap.State
         local myTeam = self._match:GetLocalTeamName()
-        local isLiveIncoming = state
+        local isLiveBall = state
             and not ballSnap.IsLocalOwner
-            and not state.VolleyUserId
             and (state.Mode == "Airborne" or state.Mode == "Rolling")
             and (ballSnap.Speed >= (config.DiveReactionMinSpeed or 12))
 
-        if isLiveIncoming and boundaryWorld then
+        if isLiveBall and boundaryWorld then
             local isEnemyKick = (not myTeam) or (state.LastKickerTeamName ~= myTeam) or self._match:AreOwnGoalsEnabled()
             if isEnemyKick then
                 local crossPos, crossTime = self._predictor:GetGoalCrossing(state, boundaryWorld, defendedGoal, ballSnap.ServerTime, 2.5)
@@ -3069,83 +3968,21 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
                     }
                 end
 
-                local diveMod = GameModules.Get(GameModules.Paths.GoalkeeperDive)
-                local diveAssist = GameModules.Get(GameModules.Paths.GoalkeeperDiveAssist)
-                local cam = workspace.CurrentCamera
-                local basisCF = cam and cam.CFrame or root.CFrame
-                local fallbackLook = flatUnit(root.CFrame.LookVector, Vector3.new(0, 0, 1))
-
-                if diveMod and diveAssist and type(diveAssist.FindFlightIntercept) == "function" then
-                    local bestMiss = math.huge
-                    local bestName = nil
-                    local bestDir = nil
-                    local bestIntercept = nil
-                    local maxSaveHeight = (diveMod.Constants and diveMod.Constants.MaximumSaveHeight) or 9.5
-                    local diveDist = (type(diveMod.GetDistance) == "function" and diveMod.GetDistance(char))
-                        or (diveMod.Constants and diveMod.Constants.Distance)
-                        or 14
-
-                    for _, dirName in ipairs(DIVE_NAMES) do
-                        local worldDir = diveMod.GetWorldDirectionByName(dirName, basisCF, fallbackLook)
-                        local ctx = {
-                            Distance = diveDist,
-                            ElapsedSeconds = 0,
-                            WarpedSeconds = 0,
-                            TravelScale = 1,
-                            GetVerticalOffset = function(t)
-                                return diveMod.GetVerticalTravel(t)
-                            end,
-                        }
-                        local ok, intercept = pcall(
-                            diveAssist.FindFlightIntercept,
-                            state,
-                            boundaryWorld,
-                            root.CFrame,
-                            worldDir,
-                            ballSnap.ServerTime,
-                            ctx
-                        )
-                        if ok and intercept and intercept.MissDistance < bestMiss then
-                            bestMiss = intercept.MissDistance
-                            bestName = dirName
-                            bestDir = worldDir
-                            bestIntercept = intercept
-                        end
-                    end
-
-                    if bestName then
-                        local legalHeight = true
-                        if incomingThreat and (incomingThreat.CrossingPosition.Y - root.Position.Y) > maxSaveHeight then
-                            legalHeight = false
-                        end
-                        diveAdvice = {
-                            DirectionName = bestName,
-                            WorldDirection = bestDir,
-                            MissDistance = bestMiss,
-                            OffsetSeconds = bestIntercept.OffsetSeconds,
-                            IsLegalHeight = legalHeight,
-                            IsReachable = bestMiss <= (config.MaxDiveMissStuds or 12),
-                            NeedsJump = (not legalHeight) and incomingThreat ~= nil,
-                        }
-                    end
-                elseif incomingThreat then
-                    -- Geometric fallback advisor if GoalkeeperDiveAssist constants aren't loaded
-                    local toCross = flatVec(incomingThreat.CrossingPosition - root.Position)
-                    local worldDir = toCross.Magnitude > 0.1 and toCross.Unit or fallbackLook
-                    local relForward = worldDir:Dot(flatUnit(basisCF.LookVector, fallbackLook))
-                    local relRight = worldDir:Dot(flatUnit(basisCF.RightVector, Vector3.new(1, 0, 0)))
-                    local aimFacing = GameModules.Get(GameModules.Paths.AimFacing)
-                    local dirName = (aimFacing and aimFacing.GetDirectionName) and aimFacing.GetDirectionName(relForward, relRight) or "F"
-                    diveAdvice = {
-                        DirectionName = dirName,
-                        WorldDirection = worldDir,
-                        MissDistance = toCross.Magnitude,
-                        OffsetSeconds = incomingThreat.ETA,
-                        IsLegalHeight = (incomingThreat.CrossingPosition.Y - root.Position.Y) <= 9.5,
-                        IsReachable = toCross.Magnitude <= 18,
-                        NeedsJump = (incomingThreat.CrossingPosition.Y - root.Position.Y) > 7.5,
-                    }
+                if incomingThreat or (state.VolleyUserId and config.UseVolleyBodyAssist) then
+                    local cam = workspace.CurrentCamera
+                    local camCF = cam and cam.CFrame or root.CFrame
+                    diveAdvice = self:_solveBestDive(state, boundaryWorld, root, camCF, ballSnap.ServerTime, config, incomingThreat)
                 end
+            end
+        end
+
+        -- Determine optimal dive trigger timing using OffsetSeconds (actual intercept time, not raw goal line ETA)
+        local shouldAutoDive = false
+        if incomingThreat and diveAdvice and diveAdvice.IsReachable then
+            local maxWindow = math.min(config.OptimalDiveWindowMax or 0.52, (diveAdvice.SaveWindowSeconds or 0.7) - 0.05)
+            local interceptT = diveAdvice.OffsetSeconds or incomingThreat.ETA
+            if interceptT >= 0.02 and interceptT <= maxWindow then
+                shouldAutoDive = true
             end
         end
 
@@ -3157,6 +3994,7 @@ LouisHub.Define("Engine/GoalkeeperAnalyzer", function(Require)
             PreShotThreat = preShotThreat,
             IncomingThreat = incomingThreat,
             DiveAdvice = diveAdvice,
+            ShouldAutoDive = shouldAutoDive,
         }
         self._lastAnalysis = result
         return result
@@ -3189,9 +4027,10 @@ local physicsPredictor = PhysicsPredictorClass.new(ctx.Ball, ctx.Match)
 local goalTargetSolver = GoalTargetSolverClass.new(ctx.Match, ctx.Ball, ctx.Player, physicsPredictor)
 local volleyAnalyzer = VolleyAnalyzerClass.new(ctx.Ball, ctx.Player, ctx.Match)
 local passLaneAnalyzer = PassLaneAnalyzerClass.new(ctx.Player, ctx.Match, goalTargetSolver)
-local tackleAnalyzer = TackleAnalyzerClass.new(ctx.Player, ctx.Ball)
+local tackleAnalyzer = TackleAnalyzerClass.new(ctx.Player, ctx.Ball, ctx.Match)
 local goalkeeperAnalyzer = GoalkeeperAnalyzerClass.new(ctx.Match, ctx.Ball, ctx.Player, physicsPredictor)
 
+tackleAnalyzer:Start()
 goalkeeperAnalyzer:Start()
 
 ctx.Engines = {
@@ -3204,15 +4043,16 @@ ctx.Engines = {
 }
 
 LouisHub.OnDestroy(function()
+    pcall(function() tackleAnalyzer:Destroy() end)
     pcall(function() goalkeeperAnalyzer:Destroy() end)
 end)
 
 LouisHub.PartLoaded[2] = true
-print("[LouisHub] Part 2 initialized (Physics, GoalSolver, Volley, PassLane, Tackle & GK Analyzers ready)")
+print(string.format("[LouisHub v%s] Part 2 initialized (Anti-GK Solver, Swept-Corridor Tackle, 8-Way DiveAssist ready)", LouisHub.Version))
 
 --============================================================================
--- LOUIS HUB // ILLEGAL SOCCER SUITE
--- PART 3: AUTOMATION CONTROLLERS & 2D/3D VISUAL OVERLAYS
+-- LOUIS HUB // ILLEGAL SOCCER SUITE v2.0
+-- PART 3: SCOPED-WRAP AUTOMATION CONTROLLERS & 2D/3D VISUAL OVERLAYS
 -- Requires Part 1 & Part 2 loaded in getgenv().LouisHub
 --============================================================================
 
@@ -3227,6 +4067,17 @@ local Players = LouisHub.SafeService("Players")
 local RunService = LouisHub.SafeService("RunService")
 local UserInputService = LouisHub.SafeService("UserInputService")
 local CoreGui = LouisHub.SafeService("CoreGui")
+
+local function flatUnit(v, fallback)
+    if typeof(v) ~= "Vector3" then
+        return fallback
+    end
+    local fv = Vector3.new(v.X, 0, v.Z)
+    if fv.Magnitude > 1e-4 then
+        return fv.Unit
+    end
+    return fallback
+end
 
 local function createExecutorGui(name)
     local gui = Instance.new("ScreenGui")
@@ -3266,7 +4117,7 @@ local function createExecutorGui(name)
 end
 
 --============================================================================
--- MODULE: Automation/ActionDispatcher (Native Game API + Safe Aim Helper)
+-- MODULE: Automation/ActionDispatcher (Scoped Wrapping + Safe Fallback)
 --============================================================================
 LouisHub.Define("Automation/ActionDispatcher", function(Require)
     local GameModules = Require("Bridge/GameModules")
@@ -3274,14 +4125,157 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
     local ActionDispatcher = {}
     ActionDispatcher.__index = ActionDispatcher
 
-    function ActionDispatcher.new(playerBridge, ballBridge, matchBridge)
-        return setmetatable({
+    function ActionDispatcher.new(store, hookGuard, playerBridge, ballBridge, matchBridge)
+        local self = setmetatable({
+            _store = store,
+            _hookGuard = hookGuard,
             _player = playerBridge,
             _ball = ballBridge,
             _match = matchBridge,
             _isShootingSequence = false,
             _lastActionAt = {},
+
+            -- Scoped override state (only active during exact auto-action window)
+            _activeShotAimRay = nil,
+            _activeShotCurve = nil,
+            _suppressShotAimAssist = false,
+            _activeDodgeDir = nil,
+            _activeDodgeUntil = 0,
+            _activeGkDiveWorldDir = nil,
+            _shotCamLockConn = nil,
+            _hooksInstalled = false,
         }, ActionDispatcher)
+        self:InstallScopedHooks()
+        return self
+    end
+
+    function ActionDispatcher:InstallScopedHooks()
+        if self._hooksInstalled or not self._hookGuard then
+            return
+        end
+        self._hooksInstalled = true
+
+        -- 1. Shot Reticle AimRay Override (Active only during AutoShoot/AutoVolley)
+        local reticleMod = GameModules.Get(GameModules.Paths.ClientReticle)
+        if reticleMod then
+            self._hookGuard:Wrap(reticleMod, "GetCameraAimRayWithoutHit", function(origFn, guard)
+                return function(...)
+                    if self._activeShotAimRay and guard:IsBypassEnabled() then
+                        local src = self._activeShotAimRay
+                        return {
+                            Origin = src.Origin,
+                            Direction = src.Direction,
+                            CameraCFrame = src.CameraCFrame,
+                            CameraFieldOfView = src.CameraFieldOfView,
+                            CameraViewportSize = src.CameraViewportSize,
+                            ScreenPosition = src.ScreenPosition,
+                            IsAirborne = src.IsAirborne,
+                        }
+                    end
+                    return origFn(...)
+                end
+            end)
+        end
+
+        -- 2. ShotAimAssist Suppression (Prevents game aim assist pulling corner shots toward GK)
+        local shotAssistMod = GameModules.Get(GameModules.Paths.ShotAimAssist)
+        if shotAssistMod then
+            self._hookGuard:Wrap(shotAssistMod, "GetAssistedDirection", function(origFn, guard)
+                return function(...)
+                    if self._suppressShotAimAssist and guard:IsBypassEnabled() then
+                        return nil
+                    end
+                    return origFn(...)
+                end
+            end)
+        end
+
+        -- 3. Curve Injection for Auto-Shot (Client prediction + Remote protocol)
+        local cpvMod = GameModules.Get(GameModules.Paths.ChargePathVelocity)
+        if cpvMod then
+            self._hookGuard:Wrap(cpvMod, "GetLaunchVelocity", function(origFn, guard)
+                return function(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12)
+                    if self._activeShotCurve ~= nil and self._isShootingSequence and guard:IsBypassEnabled() then
+                        p12 = self._activeShotCurve
+                    end
+                    return origFn(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12)
+                end
+            end)
+            self._hookGuard:Wrap(cpvMod, "Get", function(origFn, guard)
+                return function(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
+                    if self._activeShotCurve ~= nil and self._isShootingSequence and guard:IsBypassEnabled() then
+                        p10 = self._activeShotCurve
+                    end
+                    return origFn(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10)
+                end
+            end)
+        end
+
+        local protoMod = GameModules.Get(GameModules.Paths.ActionRemoteProtocol)
+        if protoMod then
+            for _, methodName in ipairs({ "Start", "Update", "Release" }) do
+                self._hookGuard:Wrap(protoMod, methodName, function(origFn, guard)
+                    return function(cmd)
+                        if self._activeShotCurve ~= nil and self._isShootingSequence and guard:IsBypassEnabled() and type(cmd) == "table" then
+                            local cmds = GameModules.Get(GameModules.Paths.ActionCommands)
+                            local kickKind = cmds and cmds.Kinds and cmds.Kinds.Kick or "Kick"
+                            if cmd.Kind == kickKind or (cmds and cmds.IsVolley and cmds.IsVolley(cmd)) then
+                                if self._activeShotCurve ~= 0 then
+                                    cmd.Curve = self._activeShotCurve
+                                end
+                            end
+                        end
+                        return origFn(cmd)
+                    end
+                end)
+            end
+        end
+
+        -- 4. Dodge Evade Direction Override (Active only during AutoDribble burst)
+        local dodgeMod = GameModules.Get(GameModules.Paths.Dodge)
+        if dodgeMod then
+            self._hookGuard:Wrap(dodgeMod, "GetDashDirection", function(origFn, guard)
+                return function(char, fallback)
+                    if self._activeDodgeDir and os.clock() <= self._activeDodgeUntil and guard:IsBypassEnabled() then
+                        local lpChar = self._player:GetCharacter()
+                        if char == nil or char == lpChar then
+                            return self._activeDodgeDir
+                        end
+                    end
+                    return origFn(char, fallback)
+                end
+            end)
+        end
+
+        -- 5. Goalkeeper 8-Way Dive Direction Override (Active ONLY during the synchronous Dive() call)
+        local gkDiveMod = GameModules.Get(GameModules.Paths.GoalkeeperDive)
+        local actionMotion = GameModules.Get(GameModules.Paths.ActionMotion)
+        if gkDiveMod then
+            self._hookGuard:Wrap(gkDiveMod, "GetDirectionChoice", function(origFn, guard)
+                return function(moveCmd, basisCF, fallbackLook)
+                    if self._activeGkDiveWorldDir and guard:IsBypassEnabled() then
+                        local desired = flatUnit(self._activeGkDiveWorldDir, nil)
+                        if desired and basisCF then
+                            local choices = (actionMotion and actionMotion.DirectionChoices) or {}
+                            local bestChoice = nil
+                            local bestDot = -math.huge
+                            for _, choice in pairs(choices) do
+                                local wDir = gkDiveMod.GetWorldDirection(choice, basisCF, fallbackLook)
+                                local d = wDir:Dot(desired)
+                                if d > bestDot then
+                                    bestDot = d
+                                    bestChoice = choice
+                                end
+                            end
+                            if bestChoice then
+                                return bestChoice
+                            end
+                        end
+                    end
+                    return origFn(moveCmd, basisCF, fallbackLook)
+                end
+            end)
+        end
     end
 
     function ActionDispatcher:CanAttempt(actionKey, minInterval)
@@ -3307,18 +4301,6 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
             UserInputType = Enum.UserInputType.MouseButton1,
             UserInputState = Enum.UserInputState.Begin,
         }
-    end
-
-    function ActionDispatcher:AimCameraAtDirection(worldDir)
-        local cam = workspace.CurrentCamera
-        if not (cam and typeof(worldDir) == "Vector3" and worldDir.Magnitude > 1e-4) then
-            return false
-        end
-        local dir = worldDir.Unit
-        local pos = cam.CFrame.Position
-        local focusDist = math.max(8, (cam.Focus.Position - pos).Magnitude)
-        cam.CFrame = CFrame.lookAt(pos, pos + dir * focusDist)
-        return true
     end
 
     function ActionDispatcher:AimCameraAtPoint(worldPoint)
@@ -3359,7 +4341,7 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
         return false
     end
 
-    function ActionDispatcher:TriggerDribble()
+    function ActionDispatcher:TriggerDribble(evadeDirection)
         if not self:CanAttempt("Dodge", 0.25) then
             return false
         end
@@ -3369,6 +4351,28 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
         if not self._player:IsLanded() or self._player:IsRagdolled() or self._player:HasDodgeBlock() then
             return false
         end
+
+        local dodgeMod = GameModules.Get(GameModules.Paths.Dodge)
+        local activeSecs = (dodgeMod and dodgeMod.Constants and dodgeMod.Constants.ActiveSeconds) or 0.35
+        local dodgeCost = (dodgeMod and dodgeMod.Constants and dodgeMod.Constants.StaminaCost) or 0.15
+        if self._player:GetStamina() < dodgeCost * 0.5 then
+            return false
+        end
+
+        local dir = flatUnit(evadeDirection, nil)
+        if dir then
+            self._activeDodgeDir = dir
+            self._activeDodgeUntil = os.clock() + activeSecs + 0.08
+            -- Fallback if BypassMode is OFF: nudge MoveCommand briefly
+            if not (self._hookGuard and self._hookGuard:IsBypassEnabled()) then
+                local cc = GameModules.Get(GameModules.Paths.CharacterControllers)
+                local char = self._player:GetCharacter()
+                if cc and char and type(cc.SetMoveCommand) == "function" then
+                    pcall(cc.SetMoveCommand, char, dir)
+                end
+            end
+        end
+
         local clientDodge = GameModules.Get(GameModules.Paths.ClientDodge)
         if clientDodge and type(clientDodge.HandleInputBegan) == "function" then
             local inp = self:CreateActionInput("Dribble")
@@ -3377,6 +4381,9 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
                 return true
             end
         end
+
+        self._activeDodgeDir = nil
+        self._activeDodgeUntil = 0
         return false
     end
 
@@ -3404,7 +4411,6 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
         local controls = GameModules.Get(GameModules.Paths.Controls)
         local vim = LouisHub.SafeService("VirtualInputManager")
 
-        -- Preferred path: Press bound RainbowFlick key via VirtualInputManager (triggers exact Gameplay.lua handler)
         if controls and type(controls.GetActionBindInputs) == "function" and vim then
             local ok, inputs = pcall(function()
                 return { controls.GetActionBindInputs("RainbowFlick") }
@@ -3426,7 +4432,6 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
             end
         end
 
-        -- Mobile / No-VIM Fallback: Official ActionRemoteProtocol command
         local proto = GameModules.Get(GameModules.Paths.ActionRemoteProtocol)
         local cmds = GameModules.Get(GameModules.Paths.ActionCommands)
         local rfMod = GameModules.Get(GameModules.Paths.RainbowFlick)
@@ -3447,6 +4452,17 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
         return false
     end
 
+    function ActionDispatcher:_clearShotOverrides()
+        if self._shotCamLockConn and self._shotCamLockConn.Connected then
+            self._shotCamLockConn:Disconnect()
+        end
+        self._shotCamLockConn = nil
+        self._activeShotAimRay = nil
+        self._activeShotCurve = nil
+        self._suppressShotAimAssist = false
+        self._isShootingSequence = false
+    end
+
     function ActionDispatcher:ExecuteShot(solution, isVolley)
         if self._isShootingSequence then
             return false
@@ -3464,46 +4480,56 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
         end
 
         self._isShootingSequence = true
+        local bypassOn = self._hookGuard and self._hookGuard:IsBypassEnabled()
         local kickInput = self:CreateActionInput("Kick")
 
-        -- Align camera cleanly toward computed launch aim vector
-        if solution and solution.TargetPosition then
+        if bypassOn and solution and solution.CalibratedAimRay then
+            -- Scoped Bypass: feed exact calibrated AimRay & Curve without jerking user's camera
+            self._activeShotAimRay = solution.CalibratedAimRay
+            self._suppressShotAimAssist = true
+            self._activeShotCurve = (solution.Curve and solution.Curve ~= 0) and solution.Curve or nil
+        elseif solution and solution.TargetPosition then
+            -- Zero-Patch Fallback: lock camera continuously during charge
             local aimPoint = solution.TargetPosition
-            if solution.AimDirection and solution.LaunchPosition then
-                local dist = (solution.TargetPosition - solution.LaunchPosition).Magnitude
-                aimPoint = solution.LaunchPosition + solution.AimDirection * math.max(dist, 12)
+            if solution.CalibratedAimRay and solution.CalibratedAimRay.Direction and solution.LaunchPosition then
+                aimPoint = solution.LaunchPosition + solution.CalibratedAimRay.Direction * 30
             end
             self:AimCameraAtPoint(aimPoint)
+            if self._store:Get("Striker.LockAimDuringShot") ~= false then
+                self._shotCamLockConn = RunService.RenderStepped:Connect(function()
+                    if self._isShootingSequence and not LouisHub._destroyed then
+                        self:AimCameraAtPoint(aimPoint)
+                    end
+                end)
+            end
         end
 
         local okBegin, began = pcall(clientShoot.HandleInputBegan, kickInput, false)
         if not (okBegin and began) then
-            self._isShootingSequence = false
+            self:_clearShotOverrides()
             return false
         end
 
-        local holdTime = math.clamp((solution and solution.ChargeSeconds) or 0.25, 0.05, 0.75)
+        local holdTime = math.clamp((solution and solution.ChargeSeconds) or 0.28, 0.05, 0.78)
         if isVolley then
-            -- Volley auto-delays release until VolleyArriveAt inside Shoot.lua; small hold keeps charge active cleanly
             holdTime = math.min(holdTime, 0.12)
         end
 
         task.delay(holdTime, function()
             if LouisHub._destroyed then
-                self._isShootingSequence = false
+                self:_clearShotOverrides()
                 return
             end
-            if solution and solution.TargetPosition then
+            if not bypassOn and solution and solution.TargetPosition then
                 local aimPoint = solution.TargetPosition
-                if solution.AimDirection and solution.LaunchPosition then
-                    local dist = (solution.TargetPosition - solution.LaunchPosition).Magnitude
-                    aimPoint = solution.LaunchPosition + solution.AimDirection * math.max(dist, 12)
+                if solution.CalibratedAimRay and solution.CalibratedAimRay.Direction and solution.LaunchPosition then
+                    aimPoint = solution.LaunchPosition + solution.CalibratedAimRay.Direction * 30
                 end
                 self:AimCameraAtPoint(aimPoint)
             end
             pcall(clientShoot.HandleInputEnded, kickInput)
-            task.delay(0.12, function()
-                self._isShootingSequence = false
+            task.delay(0.14, function()
+                self:_clearShotOverrides()
             end)
         end)
 
@@ -3530,7 +4556,16 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
             return false
         end
 
-        -- Aim camera along desired dive direction so GoalkeeperRole.Dive() picks 'F' toward intercept
+        local bypassOn = self._hookGuard and self._hookGuard:IsBypassEnabled()
+        if bypassOn and typeof(worldDirection) == "Vector3" and worldDirection.Magnitude > 1e-4 then
+            -- Scoped 1-call synchronous override: immune to WASD/thumbstick and zero camera snap
+            self._activeGkDiveWorldDir = worldDirection
+            local ok, res = pcall(gkRole.Dive)
+            self._activeGkDiveWorldDir = nil
+            return ok and res == true
+        end
+
+        -- Fallback when BypassMode is OFF: align camera to desired dive direction
         if typeof(worldDirection) == "Vector3" and worldDirection.Magnitude > 1e-4 then
             local cam = workspace.CurrentCamera
             if cam then
@@ -3543,6 +4578,12 @@ LouisHub.Define("Automation/ActionDispatcher", function(Require)
 
         local ok, res = pcall(gkRole.Dive)
         return ok and res == true
+    end
+
+    function ActionDispatcher:Destroy()
+        self:_clearShotOverrides()
+        self._activeDodgeDir = nil
+        self._activeGkDiveWorldDir = nil
     end
 
     return ActionDispatcher
@@ -3613,8 +4654,6 @@ end)
 -- MODULE: Automation/StrikerController
 --============================================================================
 LouisHub.Define("Automation/StrikerController", function(Require)
-    local GameModules = Require("Bridge/GameModules")
-
     local StrikerController = {}
     StrikerController.__index = StrikerController
 
@@ -3678,28 +4717,36 @@ LouisHub.Define("Automation/StrikerController", function(Require)
         local cfg = self._store:Get("Striker")
         local ballSnap = self._ball:GetSnapshot()
 
-        -- 1. Counter-Tackle Auto Dribble (Highest priority when carrying ball)
+        -- 1. Swept-Corridor Counter-Tackle Auto Dribble (Highest priority when carrying ball)
         if cfg.AutoDribble and ballSnap.IsLocalOwner then
             local threat = self._engines.Tackle:FindIncomingTackleThreat(
                 actorsSnapshot,
-                cfg.DribbleTriggerDistance or 18,
+                cfg.DribbleTriggerDistance or 17,
                 cfg.DribbleOnlyFacingMe ~= false
             )
             if threat then
-                if self._dispatcher:TriggerDribble() then
+                if self._dispatcher:TriggerDribble(threat.EvadeDirection) then
                     self._flickComboActive = false
-                    self._lastStatus = "AutoDribble!"
+                    self._lastStatus = string.format("Evade Dodge! (%.1fst)", threat.Distance)
                     return
+                elseif cfg.FlickFallbackOnTackle and threat.IsFrontThreat and self._player:CanUseRainbowFlick() then
+                    if self:TriggerFlickCombo() then
+                        self._lastStatus = "Flick Evade!"
+                        return
+                    end
                 end
             end
+        else
+            -- Keep tackle threat cache cleared when off-ball
+            self._engines.Tackle:FindIncomingTackleThreat(actorsSnapshot, 0, true)
         end
 
-        -- 2. Pass Lane Radar (updates cached candidates for visuals/HUD)
+        -- 2. Pass Lane Radar
         if cfg.PassLaneRadar and ballSnap.IsLocalOwner then
             self._engines.PassLane:Evaluate(actorsSnapshot)
         end
 
-        -- 3. Solve Shot Target & Zone
+        -- 3. Solve Shot Target & Anti-GK Zone
         local shotSolution = self._engines.GoalSolver:SolveBestShot(cfg, actorsSnapshot)
 
         -- 4. Active Flick -> Jump -> Bicycle/Volley Combo
@@ -3714,13 +4761,7 @@ LouisHub.Define("Automation/StrikerController", function(Require)
                         self._lastStatus = "FlickCombo: Jump"
                     end
                     if not self._player:IsChargingKickOrPass() and not self._dispatcher:IsShooting() then
-                        local vSol = shotSolution or {
-                            TargetPosition = volleyEval and nil,
-                            ChargeSeconds = 0.25,
-                        }
-                        if self._engines.GoalSolver:GetLastSolution() then
-                            vSol = self._engines.GoalSolver:GetLastSolution()
-                        end
+                        local vSol = shotSolution or self._engines.GoalSolver:GetLastSolution()
                         if self._dispatcher:ExecuteShot(vSol, true) then
                             self._flickComboActive = false
                             self._lastStatus = "FlickCombo: BicycleShot!"
@@ -3731,7 +4772,7 @@ LouisHub.Define("Automation/StrikerController", function(Require)
             end
         end
 
-        -- 5. Auto Volley / Auto Bicycle / Auto Headbutt (Incoming Ball from Teammate or Rebound)
+        -- 5. Auto Volley / Auto Bicycle / Auto Headbutt
         if cfg.AutoVolley and not ballSnap.IsLocalOwner then
             local volleyEval = self._engines.Volley:Evaluate(cfg)
             if volleyEval and volleyEval.IsAvailable then
@@ -3769,6 +4810,7 @@ LouisHub.Define("Automation/StrikerController", function(Require)
                             PowerMode = cfg.PowerMode,
                             ManualPowerPercent = cfg.ManualPowerPercent,
                             AutoCurveBypass = cfg.AutoCurveBypass,
+                            AntiGKMinMarginStuds = cfg.AntiGKMinMarginStuds,
                             HardCapDistance = 100,
                             MinShootDistance = 0,
                             MaxShootDistance = cfg.VolleyMaxDistance or 85,
@@ -3787,8 +4829,14 @@ LouisHub.Define("Automation/StrikerController", function(Require)
         if cfg.AutoShoot and ballSnap.IsLocalOwner and shotSolution and not self._flickComboActive then
             if not self._player:IsDribbling() and not self._player:IsChargingKickOrPass() and not self._dispatcher:IsShooting() then
                 if shotSolution.Zone.InRange then
-                    if cfg.AntiBlockGate and shotSolution.Blocked then
-                        self._lastStatus = "ShootHeld (" .. tostring(shotSolution.BlockKind) .. " blocking)"
+                    if cfg.AntiBlockGate and shotSolution.Blocked and shotSolution.BlockKind ~= "Barricade" then
+                        self._lastStatus = "Held (" .. tostring(shotSolution.BlockKind) .. " blocking)"
+                        return
+                    end
+
+                    -- Only hold for AntiGK if GK is literally covering the entire shot (< 1.5 st margin) at mid/long range
+                    if cfg.AntiGKReachCheck and shotSolution.GKSaveMargin and shotSolution.GKSaveMargin < 1.5 and shotSolution.Zone.Distance > 20 then
+                        self._lastStatus = string.format("Held (GK Covering %.1fst)", shotSolution.GKSaveMargin)
                         return
                     end
 
@@ -3798,7 +4846,6 @@ LouisHub.Define("Automation/StrikerController", function(Require)
                             return
                         end
                     elseif mode == "SmartAuto" then
-                        -- In SmartAuto: use Flick->Bicycle if defender is close ahead & Flick is ready & not in QuickSnap range
                         local defenderAhead = shotSolution.BlockKind == "Defender"
                         if defenderAhead and shotSolution.Zone.Distance > (cfg.QuickSnapDistance or 16) and self._player:CanUseRainbowFlick() then
                             if self:TriggerFlickCombo() then
@@ -3808,7 +4855,11 @@ LouisHub.Define("Automation/StrikerController", function(Require)
                     end
 
                     if self._dispatcher:ExecuteShot(shotSolution, false) then
-                        self._lastStatus = string.format("AutoShoot (%s | %.0fst)", tostring(cfg.ShotPlacement), shotSolution.Zone.Distance)
+                        self._lastStatus = string.format("Shoot %s (%.0fst | +%.1f)",
+                            tostring(shotSolution.TargetLabel or cfg.ShotPlacement),
+                            shotSolution.Zone.Distance,
+                            shotSolution.GKSaveMargin or 0
+                        )
                         return
                     end
                 else
@@ -3816,7 +4867,15 @@ LouisHub.Define("Automation/StrikerController", function(Require)
                 end
             end
         elseif shotSolution then
-            self._lastStatus = shotSolution.Zone.InRange and ("Ready: " .. shotSolution.Zone.Zone) or shotSolution.Zone.Zone
+            if not shotSolution.Zone.InRange then
+                self._lastStatus = shotSolution.Zone.Zone
+            elseif shotSolution.Blocked then
+                self._lastStatus = "Lane Blocked"
+            elseif shotSolution.IsGKReachable then
+                self._lastStatus = string.format("Tight Corner (%.0fst)", shotSolution.Zone.Distance)
+            else
+                self._lastStatus = string.format("Open Corner (%.0fst)", shotSolution.Zone.Distance)
+            end
         else
             self._lastStatus = "Idle"
         end
@@ -3890,25 +4949,23 @@ LouisHub.Define("Automation/GoalkeeperController", function(Require)
         local threat = analysis.IncomingThreat
         local advice = analysis.DiveAdvice
 
-        if cfg.AutoDive and threat and advice and not self._player:IsRagdolled() then
-            -- React only when ball is actually inbound toward our goal & within realistic dive window
-            if threat.ETA <= 0.72 and threat.ETA >= 0.03 then
-                if advice.NeedsJump and cfg.AutoJumpHighBall then
-                    if self._dispatcher:TriggerJump() then
-                        self._lastStatus = "AutoSave: Jump"
-                        return
-                    end
-                elseif advice.IsLegalHeight and advice.IsReachable then
-                    if self._dispatcher:ExecuteGoalkeeperDive(advice.WorldDirection) then
-                        self._lastStatus = "AutoDive: " .. tostring(advice.DirectionName)
-                        return
-                    end
+        if cfg.AutoDive and analysis.ShouldAutoDive and advice and not self._player:IsRagdolled() and not self._player:IsChargingKickOrPass() then
+            if advice.NeedsJump and cfg.AutoJumpHighBall then
+                if self._dispatcher:TriggerJump() then
+                    self._lastStatus = "AutoSave: Jump"
+                    return
+                end
+            elseif advice.IsLegalHeight and advice.IsReachable then
+                if self._dispatcher:ExecuteGoalkeeperDive(advice.WorldDirection) then
+                    self._lastStatus = string.format("AutoDive %s (%.2fs)", tostring(advice.DirectionName), advice.OffsetSeconds or 0)
+                    return
                 end
             end
         end
 
         if threat and advice then
-            self._lastStatus = string.format("Threat %.1fs | Best: %s", threat.ETA, tostring(advice.DirectionName))
+            local tag = advice.AssistActive and "ASSIST" or "RAW"
+            self._lastStatus = string.format("In %.2fs | %s (%s)", advice.OffsetSeconds or threat.ETA, tostring(advice.DirectionName), tag)
         elseif analysis.PreShotThreat then
             self._lastStatus = string.format("PreShot Alert (%.1fs)", analysis.PreShotThreat.ETA)
         else
@@ -3920,7 +4977,7 @@ LouisHub.Define("Automation/GoalkeeperController", function(Require)
 end)
 
 --============================================================================
--- MODULE: Visuals/TrajectoryOverlay3D (Pooled 3D Arc, Bounce & Target Markers)
+-- MODULE: Visuals/TrajectoryOverlay3D (Pooled 3D Arc, Bounce & Intercept)
 --============================================================================
 LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -3931,12 +4988,13 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
     local MAX_SEGMENTS = 32
     local MAX_BOUNCES = 3
 
-    function TrajectoryOverlay3D.new(store, matchBridge, ballBridge, engines)
+    function TrajectoryOverlay3D.new(store, matchBridge, ballBridge, playerBridge, engines)
         local self = setmetatable({
             _janitor = Janitor.new(),
             _store = store,
             _match = matchBridge,
             _ball = ballBridge,
+            _player = playerBridge,
             _engines = engines,
             _folder = nil,
             _segments = {},
@@ -3944,6 +5002,7 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
             _landingRing = nil,
             _targetMarker = nil,
             _gkThreatMarker = nil,
+            _gkDiveBeam = nil,
         }, TrajectoryOverlay3D)
         self:_initPool()
         return self
@@ -3984,6 +5043,7 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
         self._landingRing = self:_makePart("LandingRing", Enum.PartType.Cylinder, Vector3.new(0.12, 3.4, 3.4), Color3.fromRGB(80, 255, 140))
         self._targetMarker = self:_makePart("GoalTarget", Enum.PartType.Ball, Vector3.new(1.5, 1.5, 1.5), Color3.fromRGB(64, 255, 160))
         self._gkThreatMarker = self:_makePart("GkThreat", Enum.PartType.Ball, Vector3.new(1.8, 1.8, 1.8), Color3.fromRGB(255, 72, 72))
+        self._gkDiveBeam = self:_makePart("GkDiveDir", Enum.PartType.Block, Vector3.new(0.22, 0.14, 8), Color3.fromRGB(72, 240, 160))
     end
 
     function TrajectoryOverlay3D:_hideAll()
@@ -4005,6 +5065,9 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
         end
         if self._gkThreatMarker.Transparency ~= 1 then
             self._gkThreatMarker.Transparency = 1
+        end
+        if self._gkDiveBeam.Transparency ~= 1 then
+            self._gkDiveBeam.Transparency = 1
         end
     end
 
@@ -4059,6 +5122,16 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
                     self._gkThreatMarker.Position = threat.CrossingPosition
                     self._gkThreatMarker.Transparency = 0.2
                 end
+                local root = self._player:GetRoot()
+                if visCfg.ShowDebugOverlays and root and analysis.DiveAdvice and analysis.DiveAdvice.WorldDirection then
+                    local dir = analysis.DiveAdvice.WorldDirection
+                    local len = math.clamp(analysis.DiveAdvice.MissDistance or 10, 4, 14)
+                    self._gkDiveBeam.Size = Vector3.new(0.22, 0.12, len)
+                    self._gkDiveBeam.Color = analysis.DiveAdvice.AssistActive and Color3.fromRGB(70, 255, 160) or Color3.fromRGB(255, 200, 75)
+                    local pStart = root.Position + Vector3.new(0, -1.5, 0)
+                    self._gkDiveBeam.CFrame = CFrame.lookAt(pStart + dir * (len * 0.5), pStart + dir * len)
+                    self._gkDiveBeam.Transparency = 0.35
+                end
             end
             if ballSnap.State and (ballSnap.Mode == "Airborne" or ballSnap.Mode == "Rolling") then
                 local traj = self._engines.Physics:SampleTrajectory(
@@ -4088,9 +5161,17 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
         -- Striker Mode
         local shotSol = self._engines.GoalSolver:GetLastSolution()
         if visCfg.ShowGoalTargetMarker and shotSol and shotSol.TargetPosition then
-            self._targetMarker.Position = shotSol.TargetPosition
-            self._targetMarker.Color = shotSol.Blocked and Color3.fromRGB(255, 95, 95)
-                or (shotSol.Zone.InRange and Color3.fromRGB(70, 255, 150) or Color3.fromRGB(255, 200, 75))
+            local markerPos = shotSol.CrossingPosition or shotSol.TargetPosition
+            self._targetMarker.Position = markerPos
+            if shotSol.Blocked then
+                self._targetMarker.Color = Color3.fromRGB(255, 90, 90)
+            elseif not shotSol.Zone.InRange then
+                self._targetMarker.Color = Color3.fromRGB(255, 200, 75)
+            elseif shotSol.IsGKReachable then
+                self._targetMarker.Color = Color3.fromRGB(255, 175, 65)
+            else
+                self._targetMarker.Color = Color3.fromRGB(70, 255, 150)
+            end
             self._targetMarker.Transparency = 0.22
         end
 
@@ -4103,7 +5184,8 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
                 visCfg.TrajectoryMaxBounces or 2
             )
             if traj then
-                self:_renderArcPoints(traj.Points, accentColor)
+                local arcColor = (shotSol.Curve and shotSol.Curve ~= 0) and Color3.fromRGB(180, 120, 255) or accentColor
+                self:_renderArcPoints(traj.Points, arcColor)
             end
         elseif not ballSnap.IsLocalOwner and ballSnap.State and (ballSnap.Mode == "Airborne" or ballSnap.Mode == "Rolling") then
             local traj = self._engines.Physics:SampleTrajectory(
@@ -4131,7 +5213,7 @@ LouisHub.Define("Visuals/TrajectoryOverlay3D", function(Require)
 end)
 
 --============================================================================
--- MODULE: Visuals/WorldIndicators (Pass Target, GK Dive Arrow, Tackle Ring)
+-- MODULE: Visuals/WorldIndicators (Pass Target, GK Advisor, Tackle Ring)
 --============================================================================
 LouisHub.Define("Visuals/WorldIndicators", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -4159,7 +5241,6 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
     end
 
     function WorldIndicators:_initVisuals()
-        -- Pass Target Billboard
         local bb = Instance.new("BillboardGui")
         bb.Name = "LouisHub_PassMarker"
         bb.Size = UDim2.fromOffset(116, 28)
@@ -4196,7 +5277,6 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
         self._passLabel = lbl
         self._janitor:Add(bb, "Destroy")
 
-        -- Tackle Reach Ring
         local ring = Instance.new("Part")
         ring.Name = "LouisHub_TackleRing"
         ring.Shape = Enum.PartType.Cylinder
@@ -4212,14 +5292,13 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
         self._tackleRing = ring
         self._janitor:Add(ring, "Destroy")
 
-        -- GK Dive Advisor Floating Banner
         local gkBanner = Instance.new("Frame")
         gkBanner.Name = "LouisHub_GKAdvisor"
         gkBanner.AnchorPoint = Vector2.new(0.5, 0)
         gkBanner.Position = UDim2.new(0.5, 0, 0.17, 0)
-        gkBanner.Size = UDim2.fromOffset(260, 32)
+        gkBanner.Size = UDim2.fromOffset(290, 32)
         gkBanner.BackgroundColor3 = Color3.fromRGB(22, 16, 20)
-        gkBanner.BackgroundTransparency = 0.18
+        gkBanner.BackgroundTransparency = 0.16
         gkBanner.Visible = false
         gkBanner.Parent = self._rootGui
 
@@ -4236,7 +5315,7 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
         gkTxt.Size = UDim2.fromScale(1, 1)
         gkTxt.BackgroundTransparency = 1
         gkTxt.Font = Enum.Font.GothamBold
-        gkTxt.TextSize = 12
+        gkTxt.TextSize = 11
         gkTxt.TextColor3 = Color3.fromRGB(255, 235, 235)
         gkTxt.Text = ""
         gkTxt.Parent = gkBanner
@@ -4250,7 +5329,6 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
         local isGk = self._match:IsGoalkeeper()
         local root = self._player:GetRoot()
 
-        -- 1. Pass Lane Marker (Striker carrying ball)
         if not isGk and self._store:Get("Striker.PassLaneRadar") and self._ball:IsLocalOwner() then
             local candidates = self._engines.PassLane:GetLastCandidates()
             local best = candidates and candidates[1]
@@ -4270,13 +5348,12 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
             self._passBillboard.Enabled = false
         end
 
-        -- 2. Tackle Reach Ring (Striker off-ball)
         local cam = workspace.CurrentCamera
         if cam and self._tackleRing.Parent ~= cam then
             self._tackleRing.Parent = cam
         end
         if not isGk and root and self._store:Get("Striker.TackleReachRing") and not self._ball:IsLocalOwner() then
-            local minR, maxR = self._engines.Tackle:GetReachLimits()
+            local _, maxR = self._engines.Tackle:GetReachLimits()
             local ballPos = self._ball:GetPosition()
             local inRange = ballPos and ((ballPos - root.Position) * Vector3.new(1, 0, 1)).Magnitude <= maxR
             self._tackleRing.Size = Vector3.new(0.08, maxR * 2, maxR * 2)
@@ -4287,16 +5364,16 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
             self._tackleRing.Transparency = 1
         end
 
-        -- 3. Goalkeeper Threat & Dive Advisor Banner
         if isGk and self._store:Get("Goalkeeper.DiveAdvisor") then
             local analysis = self._engines.Goalkeeper:GetLastAnalysis()
             if analysis and analysis.IncomingThreat and analysis.DiveAdvice then
                 local adv = analysis.DiveAdvice
                 local tag = adv.NeedsJump and "JUMP" or ("DIVE " .. tostring(adv.DirectionName))
+                local assistTag = adv.AssistActive and "ASSIST LOCK" or (adv.IsLegalHeight and "LEGAL SAVE" or "HIGH BALL")
                 self._gkBannerText.Text = string.format("INBOUND %.2fs  |  %s  |  %s",
-                    analysis.IncomingThreat.ETA,
+                    adv.OffsetSeconds or analysis.IncomingThreat.ETA,
                     tag,
-                    adv.IsLegalHeight and "LEGAL SAVE" or "HIGH BALL"
+                    assistTag
                 )
                 self._gkBanner.Visible = true
             elseif analysis and analysis.PreShotThreat and self._store:Get("Goalkeeper.PreShotThreatAlert") then
@@ -4321,7 +5398,7 @@ LouisHub.Define("Visuals/WorldIndicators", function(Require)
 end)
 
 --============================================================================
--- MODULE: Visuals/PitchRadar2D (Top-Down Tactical Minimap)
+-- MODULE: Visuals/PitchRadar2D (Top-Down Tactical Minimap + Saved Position)
 --============================================================================
 LouisHub.Define("Visuals/PitchRadar2D", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -4355,9 +5432,14 @@ LouisHub.Define("Visuals/PitchRadar2D", function(Require)
 
     function PitchRadar2D:_buildUI()
         local size = self._store:Get("Visuals.RadarSize") or 168
+        local savedPos = self._store:Get("UI.RadarPos")
         local frame = Instance.new("Frame")
         frame.Name = "LouisHub_PitchRadar"
-        frame.Position = UDim2.new(0, 14, 0.5, -size * 0.65)
+        if type(savedPos) == "table" then
+            frame.Position = UDim2.new(savedPos.XS or 0, savedPos.XO or 14, savedPos.YS or 0.5, savedPos.YO or -110)
+        else
+            frame.Position = UDim2.new(0, 14, 0.5, -size * 0.65)
+        end
         frame.Size = UDim2.fromOffset(size, math.floor(size * 1.35))
         frame.BackgroundColor3 = Color3.fromRGB(12, 16, 22)
         frame.BackgroundTransparency = 0.18
@@ -4438,28 +5520,36 @@ LouisHub.Define("Visuals/PitchRadar2D", function(Require)
         self._ballDot = makeDot("Ball", 8, Color3.fromRGB(255, 235, 70), 6)
         self._landingDot = makeDot("Landing", 6, Color3.fromRGB(90, 255, 150), 4)
 
-        -- Draggable when HUD unlocked
         local dragging = false
-        local dragStart, startPos
+        local dragInput, dragStart, startPos
         self._janitor:Connect(frame.InputBegan, function(input)
             if self._store:Get("UI.HudLocked") then
                 return
             end
             if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                 dragging = true
+                dragInput = input
                 dragStart = input.Position
                 startPos = frame.Position
             end
         end)
         self._janitor:Connect(UserInputService.InputChanged, function(input)
-            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
                 local delta = input.Position - dragStart
                 frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
             end
         end)
         self._janitor:Connect(UserInputService.InputEnded, function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
                 dragging = false
+                dragInput = nil
+                local p = frame.Position
+                self._store:Set("UI.RadarPos", {
+                    XS = p.X.Scale,
+                    XO = p.X.Offset,
+                    YS = p.Y.Scale,
+                    YO = p.Y.Offset,
+                })
             end
         end)
 
@@ -4483,7 +5573,6 @@ LouisHub.Define("Visuals/PitchRadar2D", function(Require)
             local fwd = axisZ.Magnitude > 1e-4 and axisZ.Unit or Vector3.new(0, 0, 1)
             local right = Vector3.new(-fwd.Z, 0, fwd.X)
             local myTeam = self._match:GetLocalTeamName()
-            -- Orient radar so opposing goal is always at top (Y = 0)
             if myTeam == "Team2" then
                 fwd = -fwd
                 right = -right
@@ -4603,12 +5692,12 @@ local TrajectoryOverlay3DClass = LouisHub.Require("Visuals/TrajectoryOverlay3D")
 local WorldIndicatorsClass = LouisHub.Require("Visuals/WorldIndicators")
 local PitchRadar2DClass = LouisHub.Require("Visuals/PitchRadar2D")
 
-local actionDispatcher = ActionDispatcherClass.new(ctx.Player, ctx.Ball, ctx.Match)
+local actionDispatcher = ActionDispatcherClass.new(ctx.Store, ctx.HookGuard, ctx.Player, ctx.Ball, ctx.Match)
 local sprintController = SprintControllerClass.new(ctx.Store, ctx.Player, ctx.Match)
 local strikerController = StrikerControllerClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Player, ctx.Engines, actionDispatcher)
 local goalkeeperController = GoalkeeperControllerClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Player, ctx.Engines, actionDispatcher)
 
-local trajectoryOverlay3D = TrajectoryOverlay3DClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Engines)
+local trajectoryOverlay3D = TrajectoryOverlay3DClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Player, ctx.Engines)
 local worldIndicators = WorldIndicatorsClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Player, ctx.Engines, rootGui)
 local pitchRadar2D = PitchRadar2DClass.new(ctx.Store, ctx.Match, ctx.Ball, ctx.Player, ctx.Engines, rootGui)
 
@@ -4627,7 +5716,6 @@ ctx.Visuals = {
 
 local latestActorsSnapshot = { Teammates = {}, Enemies = {}, EnemyGoalkeeper = nil }
 
--- Heartbeat Loop: Actors Snapshot + Stamina Guard + Striker/GK Controllers
 ctx.Scheduler:AddHeartbeat("LouisHub_Automation", 0, function()
     latestActorsSnapshot = ctx.Player:GetAllActorsSnapshot()
     sprintController:Step()
@@ -4638,14 +5726,12 @@ ctx.Scheduler:AddHeartbeat("LouisHub_Automation", 0, function()
     end
 end)
 
--- RenderStep Loop: 3D Arc, World Indicators & 2D Radar
 ctx.Scheduler:AddRenderStep("LouisHub_Visuals", 0, function()
     trajectoryOverlay3D:Render()
     worldIndicators:Render()
     pitchRadar2D:Render(latestActorsSnapshot)
 end)
 
--- Hotkeys for Flick Combo & Smart Dive
 local hotkeyConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then
         return
@@ -4667,6 +5753,7 @@ LouisHub.OnDestroy(function()
     if hotkeyConn and hotkeyConn.Connected then
         hotkeyConn:Disconnect()
     end
+    pcall(function() actionDispatcher:Destroy() end)
     pcall(function() sprintController:Destroy() end)
     pcall(function() trajectoryOverlay3D:Destroy() end)
     pcall(function() worldIndicators:Destroy() end)
@@ -4679,11 +5766,14 @@ LouisHub.OnDestroy(function()
 end)
 
 LouisHub.PartLoaded[3] = true
-print("[LouisHub] Part 3 initialized (Striker & GK Automation + 2D Radar + 3D Trajectory active)")
+print(string.format("[LouisHub v%s] Part 3 initialized (Scoped Bypass: %s | Anti-GK + Evade + Dive active)",
+    LouisHub.Version,
+    tostring(ctx.Store:Get("Meta.BypassMode"))
+))
 
 --============================================================================
--- LOUIS HUB // ILLEGAL SOCCER SUITE
--- PART 4: TACTICAL UI DASHBOARD, QUICK BAR, TELEMETRY & CONFIG MANAGER
+-- LOUIS HUB // ILLEGAL SOCCER SUITE v2.0
+-- PART 4: PERSISTENT DASHBOARD, FLOATING TOGGLE, QUICK HUD & CONFIG MANAGER
 -- Requires Part 1, Part 2 & Part 3 loaded in getgenv().LouisHub
 --============================================================================
 
@@ -4758,24 +5848,25 @@ LouisHub.Define("UI/Components", function(Require)
             for k, v in pairs(props) do
                 inst[k] = v
             end
-            return
+            return nil
         end
         local info = TweenInfo.new(duration or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-        TweenService:Create(inst, info, props):Play()
+        local tw = TweenService:Create(inst, info, props)
+        tw:Play()
+        return tw
     end
 
-    function Components.MakeDraggable(dragHandle, moveTarget, janitor, isLockedFn, onMoved)
+    function Components.MakeDraggable(dragHandle, moveTarget, janitor, isLockedFn, onMoved, onTapped)
         local dragging = false
+        local moved = false
         local dragInput = nil
         local dragStart = nil
         local startPos = nil
 
         janitor:Connect(dragHandle.InputBegan, function(input)
-            if isLockedFn and isLockedFn() then
-                return
-            end
             if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
                 dragging = true
+                moved = false
                 dragInput = input
                 dragStart = input.Position
                 startPos = moveTarget.Position
@@ -4788,12 +5879,20 @@ LouisHub.Define("UI/Components", function(Require)
             end
             if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement then
                 local delta = input.Position - dragStart
-                moveTarget.Position = UDim2.new(
-                    startPos.X.Scale,
-                    startPos.X.Offset + delta.X,
-                    startPos.Y.Scale,
-                    startPos.Y.Offset + delta.Y
-                )
+                if delta.Magnitude > 6 then
+                    moved = true
+                end
+                if isLockedFn and isLockedFn() then
+                    return
+                end
+                if moved then
+                    moveTarget.Position = UDim2.new(
+                        startPos.X.Scale,
+                        startPos.X.Offset + delta.X,
+                        startPos.Y.Scale,
+                        startPos.Y.Offset + delta.Y
+                    )
+                end
             end
         end)
 
@@ -4801,7 +5900,11 @@ LouisHub.Define("UI/Components", function(Require)
             if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
                 dragging = false
                 dragInput = nil
-                if onMoved then
+                if not moved then
+                    if onTapped then
+                        onTapped()
+                    end
+                elseif onMoved and not (isLockedFn and isLockedFn()) then
                     onMoved(moveTarget.Position)
                 end
             end
@@ -5285,7 +6388,7 @@ LouisHub.Define("UI/ToastManager", function(Require)
 end)
 
 --============================================================================
--- MODULE: UI/TelemetryStrip & QuickBar (Role-Separated HUD)
+-- MODULE: UI/QuickHud (Floating Persistent Toggle + Telemetry Pill + QuickBar)
 --============================================================================
 LouisHub.Define("UI/QuickHud", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -5304,6 +6407,9 @@ LouisHub.Define("UI/QuickHud", function(Require)
             _ctx = ctx,
             _rootGui = rootGui,
             _onToggleDashboard = onToggleDashboard,
+            _floatBtn = nil,
+            _floatStroke = nil,
+            _floatStatusDot = nil,
             _telemetryPill = nil,
             _telemetryLabel = nil,
             _quickBar = nil,
@@ -5311,10 +6417,26 @@ LouisHub.Define("UI/QuickHud", function(Require)
             _gkRow = nil,
             _strikerToggles = {},
             _gkToggles = {},
-            _isGk = false,
         }, QuickHud)
         self:_build()
         return self
+    end
+
+    function QuickHud:_savePos(configKey, udim2)
+        self._ctx.Store:Set(configKey, {
+            XS = udim2.X.Scale,
+            XO = udim2.X.Offset,
+            YS = udim2.Y.Scale,
+            YO = udim2.Y.Offset,
+        })
+    end
+
+    function QuickHud:_loadPos(configKey, defaultUDim2)
+        local p = self._ctx.Store:Get(configKey)
+        if type(p) == "table" then
+            return UDim2.new(p.XS or 0, p.XO or 0, p.YS or 0, p.YO or 0)
+        end
+        return defaultUDim2
     end
 
     function QuickHud:_makeQuickToggle(parent, text, configPath, order, registryTable)
@@ -5376,12 +6498,70 @@ LouisHub.Define("UI/QuickHud", function(Require)
     end
 
     function QuickHud:_build()
+        local store = self._ctx.Store
+
+        -- 0. Persistent Floating Toggle Button (Always lets user open/close Dashboard without losing UI)
+        local floatBtn = Instance.new("TextButton")
+        floatBtn.Name = "LouisHub_FloatingToggle"
+        floatBtn.Position = self:_loadPos("UI.FloatBtnPos", UDim2.new(0, 18, 0.14, 0))
+        floatBtn.Size = UDim2.fromOffset(88, 30)
+        floatBtn.BackgroundColor3 = C.BgMain
+        floatBtn.BackgroundTransparency = 0.10
+        floatBtn.AutoButtonColor = false
+        floatBtn.Text = ""
+        floatBtn.ZIndex = 20
+        floatBtn.Parent = self._rootGui
+        Components.Round(floatBtn, 15)
+        local floatStroke = Components.Stroke(floatBtn, C.Accent, 1.5, 0.2)
+
+        local dot = Instance.new("Frame")
+        dot.AnchorPoint = Vector2.new(0, 0.5)
+        dot.Position = UDim2.new(0, 9, 0.5, 0)
+        dot.Size = UDim2.fromOffset(8, 8)
+        dot.BackgroundColor3 = C.Success
+        dot.BorderSizePixel = 0
+        dot.ZIndex = 21
+        dot.Parent = floatBtn
+        Components.Round(dot, 4)
+
+        local floatTxt = Instance.new("TextLabel")
+        floatTxt.Position = UDim2.fromOffset(22, 0)
+        floatTxt.Size = UDim2.new(1, -26, 1, 0)
+        floatTxt.BackgroundTransparency = 1
+        floatTxt.Font = F.Bold
+        floatTxt.TextSize = 11
+        floatTxt.TextXAlignment = Enum.TextXAlignment.Left
+        floatTxt.TextColor3 = C.TextPrimary
+        floatTxt.Text = "LOUIS"
+        floatTxt.ZIndex = 21
+        floatTxt.Parent = floatBtn
+
+        Components.MakeDraggable(
+            floatBtn,
+            floatBtn,
+            self._janitor,
+            function()
+                return store:Get("UI.HudLocked") == true
+            end,
+            function(newPos)
+                self:_savePos("UI.FloatBtnPos", newPos)
+            end,
+            function()
+                self._onToggleDashboard()
+            end
+        )
+
+        self._floatBtn = floatBtn
+        self._floatStroke = floatStroke
+        self._floatStatusDot = dot
+        self._janitor:Add(floatBtn, "Destroy")
+
         -- 1. Top Telemetry Pill
         local pill = Instance.new("Frame")
         pill.Name = "LouisHub_TelemetryPill"
         pill.AnchorPoint = Vector2.new(0.5, 0)
-        pill.Position = UDim2.new(0.5, 0, 0, 10)
-        pill.Size = UDim2.fromOffset(388, 30)
+        pill.Position = self:_loadPos("UI.TelemetryPos", UDim2.new(0.5, 0, 0, 10))
+        pill.Size = UDim2.fromOffset(412, 30)
         pill.BackgroundColor3 = C.BgMain
         pill.BackgroundTransparency = 0.14
         pill.Parent = self._rootGui
@@ -5418,9 +6598,17 @@ LouisHub.Define("UI/QuickHud", function(Require)
             self._onToggleDashboard()
         end)
 
-        Components.MakeDraggable(pill, pill, self._janitor, function()
-            return self._ctx.Store:Get("UI.HudLocked") == true
-        end)
+        Components.MakeDraggable(
+            pill,
+            pill,
+            self._janitor,
+            function()
+                return store:Get("UI.HudLocked") == true
+            end,
+            function(newPos)
+                self:_savePos("UI.TelemetryPos", newPos)
+            end
+        )
 
         self._telemetryPill = pill
         self._telemetryLabel = pillText
@@ -5430,7 +6618,7 @@ LouisHub.Define("UI/QuickHud", function(Require)
         local bar = Instance.new("Frame")
         bar.Name = "LouisHub_QuickBar"
         bar.AnchorPoint = Vector2.new(0.5, 1)
-        bar.Position = UDim2.new(0.5, 0, 1, -76)
+        bar.Position = self:_loadPos("UI.QuickBarPos", UDim2.new(0.5, 0, 1, -76))
         bar.Size = UDim2.fromOffset(426, 36)
         bar.BackgroundColor3 = C.BgMain
         bar.BackgroundTransparency = 0.22
@@ -5438,9 +6626,17 @@ LouisHub.Define("UI/QuickHud", function(Require)
         Components.Round(bar, 10)
         Components.Stroke(bar, C.Stroke, 1.2, 0.25)
 
-        Components.MakeDraggable(bar, bar, self._janitor, function()
-            return self._ctx.Store:Get("UI.HudLocked") == true
-        end)
+        Components.MakeDraggable(
+            bar,
+            bar,
+            self._janitor,
+            function()
+                return store:Get("UI.HudLocked") == true
+            end,
+            function(newPos)
+                self:_savePos("UI.QuickBarPos", newPos)
+            end
+        )
 
         local function createRoleRow(rowName)
             local r = Instance.new("Frame")
@@ -5485,11 +6681,17 @@ LouisHub.Define("UI/QuickHud", function(Require)
 
     function QuickHud:Render()
         local uiCfg = self._ctx.Store:Get("UI")
+        local dashOpen = uiCfg.DashboardOpen == true
+        local bypassOn = self._ctx.Store:Get("Meta.BypassMode") == true
+
+        self._floatBtn.Visible = uiCfg.ShowFloatingButton ~= false
+        self._floatStroke.Color = dashOpen and C.Accent or C.Stroke
+        self._floatStatusDot.BackgroundColor3 = bypassOn and C.Success or C.Warning
+
         self._telemetryPill.Visible = uiCfg.ShowTelemetryStrip == true
         self._quickBar.Visible = uiCfg.ShowQuickBar == true
 
         local isGk = self._ctx.Match:IsGoalkeeper()
-        self._isGk = isGk
         self._strikerRow.Visible = not isGk
         self._gkRow.Visible = isGk
 
@@ -5501,7 +6703,7 @@ LouisHub.Define("UI/QuickHud", function(Require)
             or self._ctx.Automation.Striker:GetStatus()
 
         self._telemetryLabel.Text = string.format(
-            "LOUIS HUB  [%s]  •  Ball %.0f st/s  •  Stam %d%%  •  %s",
+            "LOUIS v2 [%s] • %.0f st/s • Stam %d%% • %s",
             roleTag,
             ballSnap.Speed or 0,
             stamPct,
@@ -5517,7 +6719,7 @@ LouisHub.Define("UI/QuickHud", function(Require)
 end)
 
 --============================================================================
--- MODULE: UI/Dashboard (Louis Hub 4-Tab Panel + Config Save UI)
+-- MODULE: UI/Dashboard (Persistent Open/Close/Minimize + 4 Tabs)
 --============================================================================
 LouisHub.Define("UI/Dashboard", function(Require)
     local Janitor = Require("Core/Janitor")
@@ -5530,6 +6732,9 @@ LouisHub.Define("UI/Dashboard", function(Require)
     local Dashboard = {}
     Dashboard.__index = Dashboard
 
+    local FULL_HEIGHT = 408
+    local MINI_HEIGHT = 42
+
     function Dashboard.new(ctx, rootGui, toastManager)
         local self = setmetatable({
             _janitor = Janitor.new(),
@@ -5538,6 +6743,9 @@ LouisHub.Define("UI/Dashboard", function(Require)
             _toast = toastManager,
             _window = nil,
             _uiScale = nil,
+            _tabBar = nil,
+            _content = nil,
+            _minBtn = nil,
             _tabs = {},
             _tabButtons = {},
             _activeTab = "STRIKER",
@@ -5548,10 +6756,7 @@ LouisHub.Define("UI/Dashboard", function(Require)
         return self
     end
 
-    function Dashboard:_updateViewportScale()
-        if not self._uiScale then
-            return
-        end
+    function Dashboard:_getTargetScale()
         local cam = workspace.CurrentCamera
         local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
         local userScale = math.clamp(self._ctx.Store:Get("UI.HudScale") or 1.0, 0.7, 1.35)
@@ -5559,7 +6764,14 @@ LouisHub.Define("UI/Dashboard", function(Require)
         if vp.Y < 500 or vp.X < 680 then
             autoFit = math.clamp(math.min(vp.Y / 470, vp.X / 540), 0.65, 1.0)
         end
-        self._uiScale.Scale = userScale * autoFit
+        return userScale * autoFit
+    end
+
+    function Dashboard:_updateViewportScale()
+        if not self._uiScale then
+            return
+        end
+        self._uiScale.Scale = self:_getTargetScale()
     end
 
     function Dashboard:_switchTab(tabName)
@@ -5603,15 +6815,35 @@ LouisHub.Define("UI/Dashboard", function(Require)
         return page
     end
 
+    function Dashboard:_applyMinimizedState(minimized, instant)
+        local isMin = minimized == true
+        if self._minBtn then
+            self._minBtn.Text = isMin and "+" or "-"
+        end
+        if self._tabBar then
+            self._tabBar.Visible = not isMin
+        end
+        if self._content then
+            self._content.Visible = not isMin
+        end
+        local targetSize = UDim2.fromOffset(476, isMin and MINI_HEIGHT or FULL_HEIGHT)
+        if instant then
+            self._window.Size = targetSize
+        else
+            Components.Tween(self._window, 0.16, { Size = targetSize })
+        end
+    end
+
     function Dashboard:_build()
         local store = self._ctx.Store
         local win = Instance.new("Frame")
         win.Name = "LouisHub_Dashboard"
         win.AnchorPoint = Vector2.new(0.5, 0.5)
         win.Position = UDim2.fromScale(0.5, 0.5)
-        win.Size = UDim2.fromOffset(476, 396)
+        win.Size = UDim2.fromOffset(476, FULL_HEIGHT)
         win.BackgroundColor3 = C.BgMain
-        win.BackgroundTransparency = 0.06
+        win.BackgroundTransparency = 1 - math.clamp(store:Get("UI.HudOpacity") or 0.94, 0.4, 1)
+        win.ClipsDescendants = true
         win.Visible = store:Get("UI.DashboardOpen") == true
         win.Parent = self._rootGui
         Components.Round(win, 12)
@@ -5661,6 +6893,24 @@ LouisHub.Define("UI/Dashboard", function(Require)
         subBrand.Text = "Illegal Soccer Suite  •  v" .. LouisHub.Version
         subBrand.Parent = header
 
+        local minBtn = Instance.new("TextButton")
+        minBtn.AnchorPoint = Vector2.new(1, 0.5)
+        minBtn.Position = UDim2.new(1, -42, 0.5, 0)
+        minBtn.Size = UDim2.fromOffset(26, 26)
+        minBtn.BackgroundColor3 = C.BgControl
+        minBtn.AutoButtonColor = false
+        minBtn.Font = F.Bold
+        minBtn.TextSize = 14
+        minBtn.TextColor3 = C.TextPrimary
+        minBtn.Text = "-"
+        minBtn.Parent = header
+        Components.Round(minBtn, 7)
+        self._minBtn = minBtn
+
+        self._janitor:Connect(minBtn.MouseButton1Click, function()
+            store:Set("UI.DashboardMinimized", not (store:Get("UI.DashboardMinimized") == true))
+        end)
+
         local closeBtn = Instance.new("TextButton")
         closeBtn.AnchorPoint = Vector2.new(1, 0.5)
         closeBtn.Position = UDim2.new(1, -10, 0.5, 0)
@@ -5674,6 +6924,7 @@ LouisHub.Define("UI/Dashboard", function(Require)
         closeBtn.Parent = header
         Components.Round(closeBtn, 7)
 
+        -- Close hides window cleanly WITHOUT destroying UI or stopping automation
         self._janitor:Connect(closeBtn.MouseButton1Click, function()
             self:SetVisible(false)
         end)
@@ -5686,6 +6937,7 @@ LouisHub.Define("UI/Dashboard", function(Require)
         tabBar.Size = UDim2.new(1, -20, 0, 30)
         tabBar.BackgroundTransparency = 1
         tabBar.Parent = win
+        self._tabBar = tabBar
 
         local tabLayout = Instance.new("UIListLayout")
         tabLayout.FillDirection = Enum.FillDirection.Horizontal
@@ -5724,6 +6976,7 @@ LouisHub.Define("UI/Dashboard", function(Require)
         content.Parent = win
         Components.Round(content, 9)
         Components.Stroke(content, C.Stroke, 1, 0.4)
+        self._content = content
 
         --====================================================================
         -- TAB 1: STRIKER
@@ -5735,31 +6988,35 @@ LouisHub.Define("UI/Dashboard", function(Require)
             return o
         end
 
-        Components.SectionHeader(pStriker, "Auto Shoot & Smart Targeting", nextOrder())
-        Components.Toggle(pStriker, store, self._janitor, "Auto Shoot (When Carrying)", "Striker.AutoShoot", nextOrder(), "Otomatis tembak saat masuk jarak target")
+        Components.SectionHeader(pStriker, "Auto Shoot & Anti-GK Targeting", nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Auto Shoot (When Carrying)", "Striker.AutoShoot", nextOrder(), "Otomatis tembak ke sudut teraman dari GK")
         Components.Selector(pStriker, store, self._janitor, "Shot Mode", "Striker.ShotMode", { "SmartAuto", "Direct", "FlickBicycle" }, nextOrder())
-        Components.Selector(pStriker, store, self._janitor, "Goal Placement", "Striker.ShotPlacement", { "SmartCorner", "TopLeft", "TopRight", "BottomLeft", "BottomRight", "CenterLow" }, nextOrder())
+        Components.Selector(pStriker, store, self._janitor, "Goal Placement", "Striker.ShotPlacement", { "AntiGK", "SmartCorner", "TopLeft", "TopRight", "BottomLeft", "BottomRight", "CenterLow" }, nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Anti-GK Reach Gate", "Striker.AntiGKReachCheck", nextOrder(), "Tahan tembakan jika jarak jauh & GK menutup semua sudut")
+        Components.Slider(pStriker, store, self._janitor, pStriker, "Anti-GK Safe Margin", "Striker.AntiGKMinMarginStuds", 2.0, 12.0, 0.5, " st", nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Lock Aim (Fallback Mode)", "Striker.LockAimDuringShot", nextOrder(), "Kunci kamera saat charge jika Bypass Mode dimatikan")
         Components.Selector(pStriker, store, self._janitor, "Range Mode", "Striker.RangeMode", { "Smart", "Custom" }, nextOrder())
         Components.Slider(pStriker, store, self._janitor, pStriker, "Min Shoot Distance", "Striker.MinShootDistance", 0, 50, 1, " st", nextOrder())
         Components.Slider(pStriker, store, self._janitor, pStriker, "Max Shoot Distance", "Striker.MaxShootDistance", 20, 100, 1, " st", nextOrder())
         Components.Slider(pStriker, store, self._janitor, pStriker, "Quick Snap Distance", "Striker.QuickSnapDistance", 5, 25, 1, " st", nextOrder())
         Components.Selector(pStriker, store, self._janitor, "Power Mode", "Striker.PowerMode", { "Adaptive", "Full", "Manual" }, nextOrder())
         Components.Slider(pStriker, store, self._janitor, pStriker, "Manual Power %", "Striker.ManualPowerPercent", 30, 100, 1, "%", nextOrder())
-        Components.Toggle(pStriker, store, self._janitor, "Auto Curve Bypass", "Striker.AutoCurveBypass", nextOrder(), "Tendangan pisang otomatis lewati bek/barikade")
-        Components.Toggle(pStriker, store, self._janitor, "Anti-Block Shot Gate", "Striker.AntiBlockGate", nextOrder(), "Tahan tembakan jika bek tepat di depan kaki")
+        Components.Toggle(pStriker, store, self._janitor, "Auto Curve Bypass", "Striker.AutoCurveBypass", nextOrder(), "Tendangan pisang otomatis lewati bek/GK")
+        Components.Toggle(pStriker, store, self._janitor, "Anti-Block Shot Gate", "Striker.AntiBlockGate", nextOrder(), "Tahan tembakan jika bek tepat di jalur bola")
 
         Components.SectionHeader(pStriker, "Auto Volley, Bicycle & Headbutt", nextOrder())
-        Components.Toggle(pStriker, store, self._janitor, "Auto Volley Shoot", "Striker.AutoVolley", nextOrder(), "Otomatis sambut bola umpan / flick ke gawang")
-        Components.Selector(pStriker, store, self._janitor, "Volley Placement", "Striker.VolleyPlacement", { "SmartCorner", "TopLeft", "TopRight", "BottomLeft", "BottomRight", "CenterLow" }, nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Auto Volley Shoot", "Striker.AutoVolley", nextOrder(), "Otomatis sambut bola umpan / flick ke sudut kosong")
+        Components.Selector(pStriker, store, self._janitor, "Volley Placement", "Striker.VolleyPlacement", { "AntiGK", "SmartCorner", "TopLeft", "TopRight", "BottomLeft", "BottomRight", "CenterLow" }, nextOrder())
         Components.Slider(pStriker, store, self._janitor, pStriker, "Volley Max Distance", "Striker.VolleyMaxDistance", 20, 100, 1, " st", nextOrder())
         Components.Toggle(pStriker, store, self._janitor, "Allow Bicycle Shot", "Striker.AllowBicycleShot", nextOrder())
         Components.Toggle(pStriker, store, self._janitor, "Auto Jump for Bicycle", "Striker.AutoJumpForBicycle", nextOrder(), "Lompat otomatis saat bola tinggi datang")
         Components.Toggle(pStriker, store, self._janitor, "Allow Headbutt", "Striker.AllowHeadbutt", nextOrder())
 
-        Components.SectionHeader(pStriker, "Dribble Counter, Pass & Stamina", nextOrder())
-        Components.Toggle(pStriker, store, self._janitor, "Auto Dribble (Counter-Tackle)", "Striker.AutoDribble", nextOrder(), "Otomatis dodge saat musuh slide tackle ke arahmu")
-        Components.Slider(pStriker, store, self._janitor, pStriker, "Dribble Trigger Range", "Striker.DribbleTriggerDistance", 8, 30, 1, " st", nextOrder())
+        Components.SectionHeader(pStriker, "Swept-Corridor Dribble, Pass & Stamina", nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Auto Dribble (Counter-Tackle)", "Striker.AutoDribble", nextOrder(), "Dodge menyamping otomatis menjauhi koridor tackle")
+        Components.Slider(pStriker, store, self._janitor, pStriker, "Dribble Trigger Range", "Striker.DribbleTriggerDistance", 8, 28, 1, " st", nextOrder())
         Components.Toggle(pStriker, store, self._janitor, "Only Facing Me", "Striker.DribbleOnlyFacingMe", nextOrder())
+        Components.Toggle(pStriker, store, self._janitor, "Flick Fallback on Tackle", "Striker.FlickFallbackOnTackle", nextOrder(), "Gunakan Rainbow Flick jika Dodge sedang cooldown")
         Components.Toggle(pStriker, store, self._janitor, "Pass Lane Radar", "Striker.PassLaneRadar", nextOrder(), "Sorot rekan setim dengan jalur umpan terbersih")
         Components.Toggle(pStriker, store, self._janitor, "Curve & Endpoint Guide", "Striker.CurveGuide", nextOrder())
         Components.Toggle(pStriker, store, self._janitor, "Stamina Guard (Anti-Exhaust)", "Striker.StaminaGuard", nextOrder(), "Putus sprint sebelum 0% agar tidak terkunci 100%")
@@ -5771,13 +7028,15 @@ LouisHub.Define("UI/Dashboard", function(Require)
         --====================================================================
         local pGk = self:_createPage(content, "GOALKEEPER")
         o = 1
-        Components.SectionHeader(pGk, "Shot Threat & Dive Assist", nextOrder())
-        Components.Toggle(pGk, store, self._janitor, "Pre-Shot Threat Alert", "Goalkeeper.PreShotThreatAlert", nextOrder(), "Prediksi arah bidikan saat striker lawan charging")
-        Components.Toggle(pGk, store, self._janitor, "8-Way Dive Advisor", "Goalkeeper.DiveAdvisor", nextOrder(), "Tampilkan panah arah dive terbaik & tinggi legal")
-        Components.Toggle(pGk, store, self._janitor, "Auto Dive Save", "Goalkeeper.AutoDive", nextOrder(), "Otomatis dive saat bola benar-benar menuju gawang")
+        Components.SectionHeader(pGk, "Shot Threat & 8-Way Dive Assist", nextOrder())
+        Components.Toggle(pGk, store, self._janitor, "Pre-Shot Threat Alert", "Goalkeeper.PreShotThreatAlert", nextOrder(), "Prediksi arah & curve saat striker lawan charging")
+        Components.Toggle(pGk, store, self._janitor, "8-Way Dive Advisor", "Goalkeeper.DiveAdvisor", nextOrder(), "Tampilkan panah arah dive terbaik & status Assist")
+        Components.Toggle(pGk, store, self._janitor, "Auto Dive Save", "Goalkeeper.AutoDive", nextOrder(), "Otomatis dive di window intercept terbaik (anti WASD drift)")
         Components.Toggle(pGk, store, self._janitor, "Auto Jump High Ball", "Goalkeeper.AutoJumpHighBall", nextOrder())
+        Components.Toggle(pGk, store, self._janitor, "Volley Striker Body Assist", "Goalkeeper.UseVolleyBodyAssist", nextOrder(), "Antisipasi striker yang mengunci bola volley di depan kotak")
         Components.Slider(pGk, store, self._janitor, pGk, "Min Ball Speed", "Goalkeeper.DiveReactionMinSpeed", 10, 60, 1, " st/s", nextOrder())
         Components.Slider(pGk, store, self._janitor, pGk, "Max Dive Reach Miss", "Goalkeeper.MaxDiveMissStuds", 4, 24, 1, " st", nextOrder())
+        Components.Slider(pGk, store, self._janitor, pGk, "Max Intercept Window", "Goalkeeper.OptimalDiveWindowMax", 0.20, 0.70, 0.02, " s", nextOrder())
 
         Components.SectionHeader(pGk, "Goalkeeper Distribution & Zone", nextOrder())
         Components.Toggle(pGk, store, self._janitor, "Clear Guard & Safe Pass", "Goalkeeper.ClearGuard", nextOrder(), "Pantau timer forced-clear & rekan bebas")
@@ -5801,12 +7060,15 @@ LouisHub.Define("UI/Dashboard", function(Require)
         Components.Slider(pVis, store, self._janitor, pVis, "Max Bounce Preview", "Visuals.TrajectoryMaxBounces", 0, 3, 1, "", nextOrder())
         Components.Toggle(pVis, store, self._janitor, "Rebound Drop Marker", "Visuals.ShowReboundMarker", nextOrder())
         Components.Toggle(pVis, store, self._janitor, "Goal Target 3D Marker", "Visuals.ShowGoalTargetMarker", nextOrder())
+        Components.Toggle(pVis, store, self._janitor, "Show Dive Vector & Save Debug", "Visuals.ShowDebugOverlays", nextOrder())
 
-        Components.SectionHeader(pVis, "HUD Layout & Controls", nextOrder())
+        Components.SectionHeader(pVis, "HUD Layout & Persistent Controls", nextOrder())
+        Components.Toggle(pVis, store, self._janitor, "Show Floating LOUIS Pill", "UI.ShowFloatingButton", nextOrder(), "Tombol permanen untuk buka/tutup menu kapan saja")
         Components.Toggle(pVis, store, self._janitor, "Show Quick Action Bar", "UI.ShowQuickBar", nextOrder())
         Components.Toggle(pVis, store, self._janitor, "Show Top Telemetry Pill", "UI.ShowTelemetryStrip", nextOrder())
         Components.Toggle(pVis, store, self._janitor, "Lock HUD Dragging", "UI.HudLocked", nextOrder())
         Components.Slider(pVis, store, self._janitor, pVis, "Dashboard Scale", "UI.HudScale", 0.7, 1.35, 0.05, "x", nextOrder())
+        Components.Slider(pVis, store, self._janitor, pVis, "Dashboard Opacity", "UI.HudOpacity", 0.5, 1.0, 0.02, "", nextOrder())
 
         --====================================================================
         -- TAB 4: CONFIG & TELEMETRY
@@ -5817,7 +7079,7 @@ LouisHub.Define("UI/Dashboard", function(Require)
 
         local telBox = Instance.new("Frame")
         telBox.LayoutOrder = nextOrder()
-        telBox.Size = UDim2.new(1, 0, 0, 68)
+        telBox.Size = UDim2.new(1, 0, 0, 82)
         telBox.BackgroundColor3 = C.BgCard
         telBox.BorderSizePixel = 0
         telBox.Parent = pCfg
@@ -5837,6 +7099,17 @@ LouisHub.Define("UI/Dashboard", function(Require)
         telLbl.Text = "Initializing telemetry..."
         telLbl.Parent = telBox
         self._telemetryCardLbl = telLbl
+
+        Components.SectionHeader(pCfg, "Execution Engine", nextOrder())
+        Components.Toggle(
+            pCfg,
+            store,
+            self._janitor,
+            "Bypass Mode (Scoped Wrap)",
+            "Meta.BypassMode",
+            nextOrder(),
+            "Default ON: Override Reticle, AimAssist, Dodge & GK Dive tanpa snap kamera"
+        )
 
         Components.SectionHeader(pCfg, "Config Save / Load (JSON)", nextOrder())
 
@@ -5949,16 +7222,31 @@ LouisHub.Define("UI/Dashboard", function(Require)
 
         self:_switchTab("STRIKER")
         self:_updateViewportScale()
+        self:_applyMinimizedState(store:Get("UI.DashboardMinimized") == true, true)
 
         self._janitor:Add(store:OnChanged("UI.HudScale", function()
             self:_updateViewportScale()
         end))
+        self._janitor:Add(store:OnChanged("UI.DashboardMinimized", function(minState)
+            self:_applyMinimizedState(minState == true, false)
+        end))
         self._janitor:Add(store:OnChanged("UI.DashboardOpen", function(open)
-            self._window.Visible = open == true
+            local show = open == true
+            if show then
+                local targetScale = self:_getTargetScale()
+                self._uiScale.Scale = targetScale * 0.92
+                self._window.Visible = true
+                Components.Tween(self._uiScale, 0.14, { Scale = targetScale })
+            else
+                self._window.Visible = false
+            end
         end))
         self._janitor:Add(store:OnChanged("UI.HudOpacity", function(alpha)
-            local a = math.clamp(alpha or 0.92, 0.4, 1)
+            local a = math.clamp(alpha or 0.94, 0.4, 1)
             self._window.BackgroundTransparency = 1 - a
+        end))
+        self._janitor:Add(store:OnChanged("Meta.BypassMode", function(on)
+            self._toast:Push(on and "Bypass Mode: Scoped Wrap ON" or "Bypass Mode: Safe Fallback OFF", on and C.Success or C.Warning)
         end))
 
         local cam = workspace.CurrentCamera
@@ -5981,21 +7269,30 @@ LouisHub.Define("UI/Dashboard", function(Require)
         if not (self._window and self._window.Visible and self._telemetryCardLbl) then
             return
         end
+        if self._ctx.Store:Get("UI.DashboardMinimized") == true then
+            return
+        end
+
         local stats = self._ctx.Scheduler:GetStats()
         local ballSnap = self._ctx.Ball:GetSnapshot()
         local role = self._ctx.Match:GetRoleName()
         local zoneTxt = "-"
         local sol = self._ctx.Engines.GoalSolver:GetLastSolution()
         if sol and sol.Zone then
-            zoneTxt = string.format("%s (%.0f st)", tostring(sol.Zone.Zone), sol.Zone.Distance or 0)
+            zoneTxt = string.format("%s (%.0fst | +%.1f)", tostring(sol.TargetLabel or sol.Zone.Zone), sol.Zone.Distance or 0, sol.GKSaveMargin or 0)
         end
-        local fileMode = self._ctx.Store:IsFilePersistenceAvailable() and "Disk JSON" or "Memory Only"
+
+        local bypassOn = self._ctx.Store:Get("Meta.BypassMode") == true
+        local hookCount = self._ctx.HookGuard and self._ctx.HookGuard:GetWrappedCount() or 0
+        local bypassTxt = bypassOn and string.format("Scoped (%d)", hookCount) or "Fallback"
+        local fileMode = self._ctx.Store:IsFilePersistenceAvailable() and "Disk JSON" or "Memory"
 
         self._telemetryCardLbl.Text = string.format(
-            "Role: %s  |  Team: %s  |  Persistence: %s\nBall: %s (%.1f st/s)  |  Shot Zone: %s\nHeartbeat: %.2f ms  |  Render: %.2f ms  |  Guard: Active",
+            "Role: %s  |  Team: %s  |  Save: %s\nBypass: %s  |  Ball: %s (%.1f st/s)\nShot Target: %s\nHeartbeat: %.2f ms  |  Render: %.2f ms",
             role,
             tostring(self._ctx.Match:GetLocalTeamName() or "None"),
             fileMode,
+            bypassTxt,
             tostring(ballSnap.Mode),
             ballSnap.Speed or 0,
             zoneTxt,
@@ -6060,5 +7357,12 @@ LouisHub.OnDestroy(function()
 end)
 
 LouisHub.PartLoaded[4] = true
-toastManager:Push("Suite Loaded (" .. ctx.Match:GetRoleName() .. ")", Color3.fromRGB(64, 196, 255), 3.0)
-print("[LouisHub] Part 4 initialized — Louis Hub Illegal Soccer Suite is ready! Press " .. tostring(ctx.Store:Get("UI.ToggleKey")) .. " or tap MENU.")
+toastManager:Push(
+    string.format("v%s Loaded (%s | Bypass: %s)", LouisHub.Version, ctx.Match:GetRoleName(), ctx.Store:Get("Meta.BypassMode") and "ON" or "OFF"),
+    Color3.fromRGB(64, 196, 255),
+    3.2
+)
+print(string.format("[LouisHub v%s] Part 4 initialized — Ready! Press %s or tap LOUIS / MENU.",
+    LouisHub.Version,
+    tostring(ctx.Store:Get("UI.ToggleKey"))
+))
